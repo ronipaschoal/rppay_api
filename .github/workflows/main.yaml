@@ -1,0 +1,98 @@
+name: API Release
+
+on:
+  push:
+    branches: ["main"]
+
+  pull_request:
+    branches: ["main"]
+
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: rppay_test
+          MYSQL_USER: rppay
+          MYSQL_PASSWORD: rppay_ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+
+      # A versão mínima suportada; ver README.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.1"
+          extensions: pdo_mysql
+
+      - name: Lint
+        run: find api tests -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Run tests
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_NAME: rppay_test
+          TEST_DB_USER: rppay
+          TEST_DB_PASSWORD: rppay_ci
+        run: php tests/run.php
+
+  deploy:
+    name: 🎉 Deploy
+    needs: [test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # Dois pushes seguidos fariam syncs FTP sobrepostos.
+    concurrency:
+      group: production-deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.1"
+
+      # var_export gera PHP válido seja qual for o conteúdo dos secrets.
+      - name: Write config.php from secrets
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          ADMIN_ORIGINS: ${{ secrets.ADMIN_ORIGINS }}
+          SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+        run: |
+          php -r '
+            $config = [
+              "db" => [
+                "host" => getenv("DB_HOST") ?: "localhost",
+                "port" => 3306,
+                "name" => getenv("DB_NAME"),
+                "user" => getenv("DB_USER"),
+                "password" => getenv("DB_PASSWORD"),
+              ],
+              "allowed_origins" => array_values(array_filter(array_map("trim", explode(",", (string) getenv("ADMIN_ORIGINS"))))),
+              "setup_token" => (string) getenv("SETUP_TOKEN"),
+            ];
+            file_put_contents("api/config.php", "<?php\n\nreturn " . var_export($config, true) . ";\n");
+          '
+          php -l api/config.php
+
+      - name: 📂 Sync files
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          local-dir: ./api/
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          server-dir: ./
+          exclude: |
+            config.example.php

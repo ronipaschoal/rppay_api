@@ -1,0 +1,118 @@
+<?php
+
+declare(strict_types=1);
+
+namespace RpPay;
+
+final class App
+{
+    /**
+     * Rotas:
+     *
+     * Públicas (lidas pelo app):
+     *   GET  /menus                 menus ativos da barra inferior
+     *   GET  /drawer-items          itens ativos do menu lateral
+     *
+     * Admin:
+     *   POST /admin/setup           cria o primeiro admin (precisa do setup_token)
+     *   POST /admin/login           {username, password} -> {token, expiresAt}
+     *   POST /admin/logout
+     *   GET|POST       /admin/menus            listar | criar
+     *   PUT|DELETE     /admin/menus/{id}       editar | excluir
+     *   PUT            /admin/menus/order      {ids: [...]} reordena
+     *   (as mesmas rotas existem em /admin/drawer-items)
+     */
+    public static function router(\PDO $db, array $config): Router
+    {
+        $auth = new Auth($db, $config['setup_token'] ?? null);
+        $router = new Router();
+
+        // Exige login antes de chamar o handler.
+        $admin = fn (callable $handler) => function (Request $request, int ...$args) use ($auth, $handler) {
+            $auth->requireUser($request);
+            return $handler($request, ...$args);
+        };
+
+        $router->add('POST', '/admin/setup', $auth->setup(...));
+        $router->add('POST', '/admin/login', $auth->login(...));
+        $router->add('POST', '/admin/logout', $auth->logout(...));
+
+        $resources = [
+            'menus' => new NavigationMenus($db),
+            'drawer-items' => new DrawerItems($db),
+        ];
+        foreach ($resources as $path => $resource) {
+            $router->add('GET', "/$path", $resource->listPublic(...));
+            $router->add('GET', "/admin/$path", $admin($resource->listAdmin(...)));
+            $router->add('POST', "/admin/$path", $admin($resource->create(...)));
+            // Antes de /{id}, que não casaria "order" mas fica mais claro assim.
+            $router->add('PUT', "/admin/$path/order", $admin($resource->reorder(...)));
+            $router->add('PUT', "/admin/$path/{id}", $admin($resource->update(...)));
+            $router->add('DELETE', "/admin/$path/{id}", $admin($resource->delete(...)));
+        }
+
+        return $router;
+    }
+
+    /** Atende uma requisição e envia a resposta. */
+    public static function run(array $config, Request $request): void
+    {
+        self::handle($config, $request, fn () => Database::connect($config['db']))->send();
+    }
+
+    /**
+     * Atende uma requisição. [connect] abre o banco só quando a rota precisa
+     * (preflight de CORS não precisa).
+     */
+    public static function handle(array $config, Request $request, callable $connect): Response
+    {
+        $cors = self::corsHeaders($config, $request);
+
+        if ($request->method === 'OPTIONS') {
+            $response = Response::noContent();
+        } else {
+            try {
+                $response = self::router($connect(), $config)->dispatch($request);
+            } catch (HttpException $e) {
+                $body = ['error' => $e->getMessage()];
+                if ($e->fields !== []) {
+                    $body['fields'] = $e->fields;
+                }
+                $response = Response::json($body, $e->status);
+            } catch (\Throwable $e) {
+                // Detalhes só no log do servidor, nunca na resposta.
+                error_log('[rppay_api] ' . $e);
+                $response = Response::json(['error' => 'Erro interno'], 500);
+            }
+        }
+
+        $response->headers += $cors + ['Cache-Control' => 'no-store'];
+        return $response;
+    }
+
+    /**
+     * Rotas públicas aceitam qualquer origem (só leitura, dados públicos).
+     * Rotas /admin só as origens de `allowed_origins` na configuração.
+     *
+     * @return array<string, string>
+     */
+    private static function corsHeaders(array $config, Request $request): array
+    {
+        $origin = $request->header('origin');
+        $isAdmin = str_starts_with($request->path, '/admin/');
+        $headers = [
+            'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers' => 'Content-Type, Authorization',
+            'Access-Control-Max-Age' => '600',
+            'Vary' => 'Origin',
+        ];
+
+        if (!$isAdmin) {
+            return ['Access-Control-Allow-Origin' => '*'] + $headers;
+        }
+        if ($origin !== null && in_array($origin, $config['allowed_origins'] ?? [], true)) {
+            return ['Access-Control-Allow-Origin' => $origin] + $headers;
+        }
+        return ['Vary' => 'Origin'];
+    }
+}
