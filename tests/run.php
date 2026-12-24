@@ -36,12 +36,12 @@ $config = [
 ];
 
 $db = Database::connect($dbConfig);
-$db->exec('DROP TABLE IF EXISTS admin_tokens, admin_users, drawer_items, navigation_menus');
+$db->exec('DROP TABLE IF EXISTS login_attempts, admin_tokens, admin_users, drawer_items, navigation_menus');
 $db->exec((string) file_get_contents(__DIR__ . '/../database/schema.sql'));
 $db->exec((string) file_get_contents(__DIR__ . '/../database/seed.sql'));
 
 /** @return array{int, mixed, array<string, string>} status, corpo, headers */
-function call(string $method, string $path, mixed $body = null, ?string $token = null, ?string $origin = null): array
+function call(string $method, string $path, mixed $body = null, ?string $token = null, ?string $origin = null, string $ip = '192.0.2.1'): array
 {
     global $config, $db;
     $headers = [];
@@ -52,7 +52,7 @@ function call(string $method, string $path, mixed $body = null, ?string $token =
         $headers['origin'] = $origin;
     }
     $raw = $body === null ? '' : (is_string($body) ? $body : json_encode($body));
-    $response = App::handle($config, new Request($method, $path, $headers, $raw), fn () => $db);
+    $response = App::handle($config, new Request($method, $path, $headers, $raw, $ip), fn () => $db);
     return [$response->status, json_decode(json_encode($response->body), true), $response->headers];
 }
 
@@ -136,6 +136,34 @@ for ($i = 0; $i < 5; $i++) {
 [$status] = call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa']);
 check('5 senhas erradas bloqueiam o login', $status === 429, $status);
 $db->exec('UPDATE admin_users SET locked_until = NULL');
+
+echo "Limite de login por IP\n";
+$ip = '198.51.100.7';
+for ($i = 1; $i <= 10; $i++) {
+    // Um usuário diferente por vez: o bloqueio por usuário não pegaria.
+    [$status] = call('POST', '/admin/login', ['username' => "spray$i", 'password' => 'errada'], ip: $ip);
+}
+check('10 falhas do mesmo IP ainda dão 401', $status === 401, $status);
+[$status] = call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa'], ip: $ip);
+check('na 11ª o IP leva 429, mesmo com a senha certa', $status === 429, $status);
+[$status] = call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa'], ip: '198.51.100.8');
+check('outro IP continua entrando', $status === 200, $status);
+check('o bloqueio do IP não conta contra o usuário',
+    (int) $db->query("SELECT failed_attempts FROM admin_users WHERE username = 'roni'")->fetchColumn() === 0);
+check('payload inválido não conta como falha',
+    call('POST', '/admin/login', ['username' => 1], ip: '198.51.100.9')[0] === 422
+    && $db->query("SELECT COUNT(*) FROM login_attempts WHERE ip = '198.51.100.9'")->fetchColumn() == 0);
+$db->exec("UPDATE login_attempts SET window_started_at = UTC_TIMESTAMP() - INTERVAL 16 MINUTE WHERE ip = '$ip'");
+[$status] = call('POST', '/admin/login', ['username' => 'spray1', 'password' => 'errada'], ip: $ip);
+check('vencida a janela de 15 min, o IP volta a tentar', $status === 401, $status);
+check('e a contagem recomeça do 1',
+    (int) $db->query("SELECT failed_attempts FROM login_attempts WHERE ip = '$ip'")->fetchColumn() === 1);
+[$status] = call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa'], ip: $ip);
+check('e entra com a senha certa', $status === 200, $status);
+
+$_SERVER['REMOTE_ADDR'] = '203.0.113.5';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '10.0.0.1';
+check('Request usa o REMOTE_ADDR e ignora X-Forwarded-For', Request::fromGlobals()->ip === '203.0.113.5');
 
 echo "CRUD de menus\n";
 [$status, $list] = call('GET', '/admin/menus', token: $token);
