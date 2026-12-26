@@ -303,8 +303,11 @@ To run it manually:
 
 ```bash
 curl --fail-with-body -sS -X POST https://api.rppay.ronipaschoal.com.br/admin/migrate \
-  -H "Authorization: Bearer <MIGRATION_TOKEN>"
+  -H "Authorization: Bearer <MIGRATION_TOKEN>" \
+  -H 'Content-Type: application/json' -d '{}'
 ```
+
+The empty JSON body is required: the hosting's ModSecurity rejects a `POST` without a body with 406.
 
 The first run in production only records `0001` and `0002` (their tables already exist there) and creates the app account tables of `0003`.
 
