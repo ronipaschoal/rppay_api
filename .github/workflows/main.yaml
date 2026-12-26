@@ -74,6 +74,8 @@ jobs:
           # Var do environment ou, na produção de hoje, o secret do repositório.
           ADMIN_ORIGINS: ${{ vars.ADMIN_ORIGINS || secrets.ADMIN_ORIGINS }}
           SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+          # Opcional: sem var/secret, vale só a origem de produção do app.
+          APP_ORIGINS: ${{ vars.APP_ORIGINS || secrets.APP_ORIGINS }}
           MIGRATION_TOKEN: ${{ secrets.MIGRATION_TOKEN }}
           APP_ENV: ${{ github.ref_name == 'main' && 'production' || 'development' }}
         run: |
@@ -87,6 +89,7 @@ jobs:
                 "password" => getenv("DB_PASSWORD"),
               ],
               "allowed_origins" => array_values(array_filter(array_map("trim", explode(",", (string) getenv("ADMIN_ORIGINS"))))),
+              "app_origins" => array_values(array_filter(array_map("trim", explode(",", (string) (getenv("APP_ORIGINS") ?: "https://rppay.ronipaschoal.com.br"))))),
               "setup_token" => (string) getenv("SETUP_TOKEN"),
               "migration_token" => (string) getenv("MIGRATION_TOKEN"),
               "environment" => getenv("APP_ENV"),

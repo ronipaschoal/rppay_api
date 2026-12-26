@@ -10,21 +10,23 @@ Deployed at [`https://api.rppay.ronipaschoal.com.br`](https://api.rppay.ronipasc
 
 ## 📱 About the project
 
-The API has two kinds of routes:
+The API has three kinds of routes:
 
 * **Public** (read-only, read by the app): the active bottom bar menus and the active drawer items, in order.
+* **App accounts** (`/auth`, used by the app): registration, login, current user and logout of the app's end users. These accounts are completely separate from the admins.
 * **Admin** (login required, used by the admin panel): create, edit, delete, activate/deactivate and reorder those items.
 
 Currently, the project includes:
 
 * Public routes `GET /menus` and `GET /drawer-items`
+* App end-user registration and login with a token (valid for 30 days), separate from the admins
 * Admin login with a token (valid for 12 hours)
-* Login lockout after 5 wrong passwords in a row (for 15 minutes)
-* Per-IP login limit: 10 failures in 15 minutes (for any user) → 429
+* Login lockout after 5 wrong passwords in a row (for 15 minutes), for admins and app users
+* Per-IP limits: 10 failed logins per 15 minutes, and 10 registrations per hour
 * Webview urls only accepted if they are `https` and from a domain the app opens
 * Full CRUD and reordering for menus and drawer items
 * Per-field validation, with all errors returned together
-* Open CORS on the public routes, restricted to the configured origins on the `/admin` routes
+* Open CORS on the public routes, restricted to the configured origins on the `/admin` and `/auth` routes
 * Creation of the first admin through a setup route that can be turned off
 * Database migrations applied automatically on every deploy (`POST /admin/migrate`)
 * Integration tests against a test MySQL/MariaDB database
@@ -36,12 +38,12 @@ RP Pay is split into three repositories:
 
 | Project | What it does | Relation to this API |
 | ------- | ------------ | -------------------- |
-| [`rppay`](https://github.com/ronipaschoal/rppay) | Flutter app (the fictional bank) | Reads `GET /menus` and `GET /drawer-items` on startup |
+| [`rppay`](https://github.com/ronipaschoal/rppay) | Flutter app (the fictional bank) | Reads `GET /menus` and `GET /drawer-items` on startup; users sign up and log in through `/auth` |
 | [`rppay_api`](https://github.com/ronipaschoal/rppay_api) | This API (PHP + MySQL) | Stores the data |
 | [`rppay_admin`](https://github.com/ronipaschoal/rppay_admin) | Flutter web panel | Edits the data through the `/admin` routes |
 
 ```text
-rppay (app) ──GET /menus, /drawer-items──▶ rppay_api ◀──/admin/... (token)── rppay_admin (panel)
+rppay (app) ──/menus, /drawer-items, /auth/...──▶ rppay_api ◀──/admin/... (token)── rppay_admin (panel)
                                               │
                                             MySQL
 ```
@@ -54,14 +56,16 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * **`Router`** matches method + path; `{id}` only accepts numeric ids. A known path with the wrong method gives 405, an unknown path gives 404.
 * **`Resource`** is the CRUD base class: list (public and admin), create at the end of the list, edit, delete and reorder. Each resource (`NavigationMenus`, `DrawerItems`) only defines its table, its validation and its public JSON format.
 * **`Validator`** collects errors per field and throws a single 422 at the end.
-* **`Auth`** handles setup, login, logout and token verification.
+* **`Auth`** handles admin setup, login, logout and token verification.
+* **`AppAuth`** does the same for the app's end users: registration, login, current user and logout, with its own tables. An admin token is not accepted on `/auth` and an app token is not accepted on `/admin`.
 * **`Migrator`** applies the pending files of `api/migrations/`, in order, and records them in `schema_migrations`. **`Migrations`** is the `POST /admin/migrate` route that the deploy calls.
 
 ### Security
 
 * Passwords stored with `password_hash` (bcrypt). The hash is redone on login if the default algorithm changes.
 * The login token is random (32 bytes, in hex) and the database stores only its **SHA-256**.
-* Login verifies a hash even when the user doesn't exist, so the response time doesn't reveal which users exist.
+* Login verifies a hash even when the user doesn't exist, so the response time doesn't reveal which users exist. App passwords use a fixed bcrypt cost (12), the same as the dummy hash used for that check.
+* Failed logins and registrations are limited per IP (`REMOTE_ADDR`) in fixed windows. Registrations with an email that already exists also count, so the 409 can't be used to check emails in bulk. The app and admin limits are kept apart, so one doesn't block the other.
 * Urls are only accepted if they are absolute `http(s)` urls, which rejects `javascript:` and the like.
 * Webview urls (the `url` of a `webview` menu and the `actionValue` of a `webview` drawer item) must also be `https` and have a host in the webview allowlist (see [Webview allowlist](#webview-allowlist)). External links (`external_link`) are opened outside the app and are not limited to that list.
 * Besides the per-user lockout, each IP may fail the login 10 times in 15 minutes (for any username, existing or not); after that the login responds 429 until the window ends. The IP is `REMOTE_ADDR` only (`X-Forwarded-For` is ignored, since anyone can send it). Wrong `/admin/migrate` tokens count in the same limit (table `login_attempts`).
@@ -89,7 +93,8 @@ rppay_api/
 │   │   └── .htaccess             # Require all denied: the .sql files are never served
 │   └── src/
 │       ├── App.php               # Routes, CORS and error handling
-│       ├── Auth.php              # Setup, login, logout, token verification and per-IP limit
+│       ├── Auth.php              # Admin setup, login, logout and token verification and per-IP limit
+│       ├── AppAuth.php           # App users: registration, login, current user and logout
 │       ├── Migrator.php          # Migration runner and the /admin/migrate route
 │       ├── Http.php              # Request, Response, Router, HttpException and Database (PDO)
 │       ├── Resource.php          # Generic CRUD + Validator
@@ -112,7 +117,10 @@ rppay_api/
 | `drawer_items` | Drawer items (`kind`, `label`, `icon`, `color`, `action`, `action_value`, `position`, `active`) |
 | `admin_users` | Admins (username, password hash, failed attempts, lockout) |
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
-| `login_attempts` | Failed logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
+| `app_users` | App end users (name, email in lowercase and unique, password hash, failed attempts, lockout) |
+| `app_user_tokens` | App login tokens (SHA-256 only), with expiry |
+| `app_auth_attempts` | Per-IP counters for the `/auth` routes (`login` failures and `register` attempts), in fixed windows |
+| `login_attempts` | Failed admin logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
 | `schema_migrations` | Migrations already applied (`version` = file name, `applied_at`), created by the runner |
 
 The tables are created by the files in `api/migrations/` (see [Migrations](#-migrations)).
@@ -123,6 +131,10 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 | --- | --- | --- | --- |
 | GET | `/menus` | – | Active bottom bar menus, in order |
 | GET | `/drawer-items` | – | Active drawer items, in order |
+| POST | `/auth/register` | – | `{name, email, password}` → 201 `{token, expiresAt, user}` |
+| POST | `/auth/login` | – | `{email, password}` → `{token, expiresAt, user}` |
+| GET | `/auth/me` | app token | `{user}` of the token |
+| POST | `/auth/logout` | app token | Invalidates the token (204) |
 | POST | `/admin/setup` | setup token | Creates the first admin |
 | POST | `/admin/login` | – | `{username, password}` → `{token, expiresAt}` |
 | POST | `/admin/logout` | token | Invalidates the token |
@@ -134,6 +146,22 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 The `/admin/drawer-items...` routes are the same as the `/admin/menus...` ones.
 
 `/admin` routes require `Authorization: Bearer <token>`. The token is valid for 12 hours. Five wrong passwords in a row lock that user's login for 15 minutes, and 10 failures from the same IP in 15 minutes block the login from that IP (429). Errors come as `{"error": "...", "fields": {"field": "..."}}` (`fields` only on validation, status 422).
+
+### App accounts (`/auth`)
+
+Registration and login return the same body. `expiresAt` is in UTC; the token is valid for 30 days:
+
+```json
+{"token": "<64 hex characters>", "expiresAt": "2027-01-25T12:00:00Z", "user": {"id": 1, "name": "Maria da Silva", "email": "maria@example.com"}}
+```
+
+`GET /auth/me` returns `{"user": {"id": 1, "name": "...", "email": "..."}}`. Send the app token as `Authorization: Bearer <token>`.
+
+* **Registration**: `name` with 2 to 100 characters (extra spaces are removed), a valid `email` up to 191 characters and a `password` with 10 to 72 characters. The password confirmation is checked only in the app. The email is stored trimmed and in lowercase, so `Maria@Example.com` and `maria@example.com` are the same account. Invalid data gives 422 with `fields`; an email that already has an account gives 409 (with `fields.email`).
+* **Login**: `email` (any case) and `password`. A wrong email or password gives 401 `{"error": "E-mail ou senha inválidos"}`, the same for both. Missing fields give 422.
+* **Limits**: 5 wrong passwords in a row lock the account for 15 minutes. Per IP, 10 failed logins in 15 minutes or 10 registrations in 1 hour give 429 until the window ends.
+* **Logout** always responds 204 and deletes the token sent, if any.
+* Missing, unknown, expired or revoked tokens give 401 on `/auth/me`.
 
 ### Menu (`/menus`)
 
@@ -220,6 +248,7 @@ php -S 127.0.0.1:8000 -t api api/index.php
 | --- | -------- |
 | `db` | Database `host`, `port`, `name`, `user` and `password` |
 | `allowed_origins` | Origins allowed to call the `/admin` routes (the admin panel; in development, for example `http://localhost:8081`) |
+| `app_origins` | Origins allowed to call the `/auth` routes (the app on the web; in development, for example `http://localhost:8080`). The mobile app sends no `Origin` and doesn't need it. When the key is missing, only `https://rppay.ronipaschoal.com.br` is allowed |
 | `setup_token` | Only needed to create the first admin. When empty, the `/admin/setup` route responds 404 |
 | `migration_token` | Token of `POST /admin/migrate`. When empty, the route responds 404 |
 | `environment` | `production` (default) or `development`; outside production every response has `X-Robots-Tag: noindex, nofollow` |
@@ -236,7 +265,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 98 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, migrations (runner and `/admin/migrate` route), environments and logout.
+There are 146 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
@@ -246,7 +275,7 @@ The folder is inside `api/` because only `api/` is deployed. It is never served:
 
 ### Adding a migration
 
-1. Create the next file, for example `api/migrations/0003_app_users.sql`. One file can have several statements separated by `;`.
+1. Create the next file, for example `api/migrations/0004_description.sql`. One file can have several statements separated by `;`.
 2. **Additive and idempotent only**: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS` (MariaDB), new tables and columns with defaults. Nothing that drops or renames what the deployed code still uses, and nothing that fails if it runs twice.
 3. **Never edit a migration that is already in `main` or `dev`**: it has already run there. Fix it with a new file.
 4. Run the tests (they build the test database from the migrations) and open the PR.
@@ -280,7 +309,7 @@ curl --fail-with-body -sS -X POST https://api.rppay.ronipaschoal.com.br/admin/mi
 
 The empty JSON body is required: the hosting's ModSecurity rejects a `POST` without a body with 406.
 
-The first run in production only records `0001` and `0002`: their tables already exist there.
+The first run in production only records `0001` and `0002` (their tables already exist there) and creates the app account tables of `0003`.
 
 ## 🔄 CI/CD
 
@@ -316,12 +345,14 @@ The deploy job uses the GitHub environment of the branch. A secret or variable d
 | `SETUP_TOKEN` | only for creating the first admin | only if the dev database has no admin |
 | `MIGRATION_TOKEN` | long random text | another long random text |
 | `ADMIN_ORIGINS` | `https://admin.rppay.ronipaschoal.com.br` (several separated by commas) | use the variable below |
+| `APP_ORIGINS` | optional: origins of the `/auth` routes (when empty, `https://rppay.ronipaschoal.com.br`) | use the variable below |
 
 ### Variables
 
 | Variable | Default (when not defined) | `development` environment |
 | --- | --- | --- |
 | `ADMIN_ORIGINS` | the `ADMIN_ORIGINS` secret | `https://dev.admin.rppay.ronipaschoal.com.br` |
+| `APP_ORIGINS` | the `APP_ORIGINS` secret, or `https://rppay.ronipaschoal.com.br` | `https://dev.rppay.ronipaschoal.com.br` |
 | `API_URL` | `https://api.rppay.ronipaschoal.com.br` | `https://dev.api.rppay.ronipaschoal.com.br` |
 | `FTP_SERVER_DIR` | `./` | only if the FTP account doesn't point to the subdomain folder |
 

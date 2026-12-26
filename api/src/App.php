@@ -13,6 +13,12 @@ final class App
      *   GET  /menus                 menus ativos da barra inferior
      *   GET  /drawer-items          itens ativos do menu lateral
      *
+     * Usuários do app (contas separadas dos admins):
+     *   POST /auth/register        {name, email, password} -> {token, expiresAt, user}
+     *   POST /auth/login           {email, password} -> {token, expiresAt, user}
+     *   GET  /auth/me              {user} (token do app)
+     *   POST /auth/logout
+     *
      * Admin:
      *   POST /admin/setup           cria o primeiro admin (precisa do setup_token)
      *   POST /admin/migrate         aplica as migrações pendentes (precisa do
@@ -27,6 +33,7 @@ final class App
     public static function router(\PDO $db, array $config): Router
     {
         $auth = new Auth($db, $config['setup_token'] ?? null);
+        $appAuth = new AppAuth($db);
         $router = new Router();
 
         // Exige login antes de chamar o handler.
@@ -34,6 +41,11 @@ final class App
             $auth->requireUser($request);
             return $handler($request, ...$args);
         };
+
+        $router->add('POST', '/auth/register', $appAuth->register(...));
+        $router->add('POST', '/auth/login', $appAuth->login(...));
+        $router->add('GET', '/auth/me', $appAuth->me(...));
+        $router->add('POST', '/auth/logout', $appAuth->logout(...));
 
         $router->add('POST', '/admin/setup', $auth->setup(...));
         $router->add('POST', '/admin/login', $auth->login(...));
@@ -104,9 +116,14 @@ final class App
         return $response;
     }
 
+    /** Origem do app web, usada quando a configuração não tem `app_origins`. */
+    private const DEFAULT_APP_ORIGINS = ['https://rppay.ronipaschoal.com.br'];
+
     /**
      * Rotas públicas aceitam qualquer origem (só leitura, dados públicos).
-     * Rotas /admin só as origens de `allowed_origins` na configuração.
+     * Rotas /admin só as origens de `allowed_origins` na configuração, e
+     * rotas /auth (contas do app) só as de `app_origins`. O app no celular
+     * não manda Origin e não depende de CORS.
      * /admin/migrate é chamada só de servidor a servidor: nunca tem CORS.
      *
      * @return array<string, string>
@@ -114,7 +131,11 @@ final class App
     private static function corsHeaders(array $config, Request $request): array
     {
         $origin = $request->header('origin');
-        $isAdmin = str_starts_with($request->path, '/admin/');
+        $allowed = match (true) {
+            str_starts_with($request->path, '/admin/') => $config['allowed_origins'] ?? [],
+            str_starts_with($request->path, '/auth/') => $config['app_origins'] ?? self::DEFAULT_APP_ORIGINS,
+            default => null,
+        };
         $headers = [
             'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, OPTIONS',
             'Access-Control-Allow-Headers' => 'Content-Type, Authorization',
@@ -122,10 +143,10 @@ final class App
             'Vary' => 'Origin',
         ];
 
-        if (!$isAdmin) {
+        if ($allowed === null) {
             return ['Access-Control-Allow-Origin' => '*'] + $headers;
         }
-        if ($request->path !== '/admin/migrate' && $origin !== null && in_array($origin, $config['allowed_origins'] ?? [], true)) {
+        if ($request->path !== '/admin/migrate' && $origin !== null && in_array($origin, $allowed, true)) {
             return ['Access-Control-Allow-Origin' => $origin] + $headers;
         }
         return ['Vary' => 'Origin'];

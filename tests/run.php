@@ -15,6 +15,7 @@ namespace RpPay;
 
 require __DIR__ . '/../api/src/Http.php';
 require __DIR__ . '/../api/src/Auth.php';
+require __DIR__ . '/../api/src/AppAuth.php';
 require __DIR__ . '/../api/src/Migrator.php';
 require __DIR__ . '/../api/src/Resource.php';
 require __DIR__ . '/../api/src/Resources.php';
@@ -34,6 +35,7 @@ if (!str_ends_with($dbConfig['name'], '_test')) {
 $config = [
     'db' => $dbConfig,
     'allowed_origins' => ['https://admin.example.com'],
+    'app_origins' => ['https://app.example.com'],
     'setup_token' => 'setup-secret',
     'migration_token' => 'migration-secret',
 ];
@@ -253,6 +255,154 @@ check('item webview de domínio fora da lista dá 422', $status === 422 && isset
 check('editar para webview com http dá 422', $status === 422 && isset($body['fields']['actionValue']), $body);
 [$status, $body] = call('PUT', "/admin/drawer-items/{$item['id']}", $drawerWebview('https://webview.ronipaschoal.com.br/ajuda?u={user.name}'), $token);
 check('edita para webview de domínio permitido', $status === 200 && $body['action'] === 'webview', $body);
+
+echo "Contas do app: cadastro\n";
+$ip = '203.0.113.10';
+[$status, $body] = call('POST', '/auth/register', ['name' => ' ', 'email' => 'nao-e-email', 'password' => 'curta'], ip: $ip);
+check('cadastro inválido dá 422 com os 3 campos', $status === 422 && $body['error'] === 'Dados inválidos'
+    && array_keys($body['fields']) === ['name', 'email', 'password'], $body);
+check('mensagens de validação em português',
+    ($body['fields']['password'] ?? null) === 'A senha deve ter ao menos 10 caracteres'
+    && ($body['fields']['email'] ?? null) === 'Informe um e-mail válido', $body);
+[$status, $body] = call('POST', '/auth/register', ['name' => str_repeat('a', 101), 'email' => 'a@b.co', 'password' => str_repeat('x', 73)], ip: $ip);
+check('nome com 101 caracteres e senha com 73 dão 422', $status === 422
+    && isset($body['fields']['name'], $body['fields']['password']) && !isset($body['fields']['email']), $body);
+[$status, $body] = call('POST', '/auth/register', ['name' => 'Maria', 'email' => str_repeat('a', 180) . '@example.com', 'password' => 'senha-bem-longa'], ip: $ip);
+check('e-mail longo demais dá 422', $status === 422 && isset($body['fields']['email']), $body);
+[$status] = call('POST', '/auth/register', '[1]', ip: $ip);
+check('cadastro com corpo que não é objeto dá 400', $status === 400);
+check('erro de validação não gasta o limite de cadastros',
+    $db->query("SELECT COUNT(*) FROM app_auth_attempts WHERE ip = '$ip'")->fetchColumn() == 0);
+
+[$status, $body] = call('POST', '/auth/register', ['name' => '  Maria   da Silva ', 'email' => ' Maria@Example.COM ', 'password' => 'senha-do-app-1'], ip: $ip);
+check('cadastro dá 201 com token e usuário', $status === 201 && strlen($body['token'] ?? '') === 64
+    && $body['user'] === ['id' => $body['user']['id'] ?? null, 'name' => 'Maria da Silva', 'email' => 'maria@example.com']
+    && is_int($body['user']['id']), $body);
+check('expiresAt em 30 dias', abs(strtotime($body['expiresAt'] ?? '') - (time() + 30 * 86400)) < 60, $body);
+$appToken = $body['token'];
+$appUserId = $body['user']['id'];
+check('token do app não fica em texto puro no banco',
+    $db->query("SELECT COUNT(*) FROM app_user_tokens WHERE token_hash = '$appToken'")->fetchColumn() == 0
+    && $db->query("SELECT COUNT(*) FROM app_user_tokens WHERE token_hash = '" . hash('sha256', $appToken) . "'")->fetchColumn() == 1);
+check('senha guardada com bcrypt', password_verify('senha-do-app-1',
+    (string) $db->query("SELECT password_hash FROM app_users WHERE id = $appUserId")->fetchColumn()));
+check('conta do app não vira admin',
+    $db->query("SELECT COUNT(*) FROM admin_users WHERE username LIKE '%maria%'")->fetchColumn() == 0);
+
+[$status, $body] = call('POST', '/auth/register', ['name' => 'Outra Maria', 'email' => 'MARIA@example.com', 'password' => 'outra-senha-longa'], ip: $ip);
+check('e-mail já cadastrado (sem diferenciar maiúsculas) dá 409', $status === 409
+    && isset($body['fields']['email']), $body);
+
+echo "Contas do app: login\n";
+[$status, $body] = call('POST', '/auth/login', ['email' => 'MARIA@example.com ', 'password' => 'senha-do-app-1'], ip: $ip);
+check('login dá 200 com token e usuário', $status === 200 && strlen($body['token'] ?? '') === 64
+    && $body['user'] === ['id' => $appUserId, 'name' => 'Maria da Silva', 'email' => 'maria@example.com']
+    && isset($body['expiresAt']), $body);
+$appToken2 = $body['token'];
+check('cada login gera um token novo', $appToken2 !== $appToken);
+[$status, $body] = call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'errada'], ip: $ip);
+check('senha errada dá 401 genérico', $status === 401 && $body === ['error' => 'E-mail ou senha inválidos'], $body);
+[$status, $body2] = call('POST', '/auth/login', ['email' => 'ninguem@example.com', 'password' => 'errada'], ip: $ip);
+check('e-mail inexistente dá o mesmo 401', $status === 401 && $body2 === $body, $body2);
+[$status] = call('POST', '/auth/login', ['email' => 'maria@example.com'], ip: $ip);
+check('login sem senha dá 422', $status === 422);
+check('admin não entra pelo login do app',
+    call('POST', '/auth/login', ['email' => 'roni', 'password' => 'senha-bem-longa'], ip: '203.0.113.11')[0] === 401);
+
+echo "Contas do app: sessão\n";
+[$status, $body] = call('GET', '/auth/me', token: $appToken);
+check('GET /auth/me devolve o usuário', $status === 200
+    && $body === ['user' => ['id' => $appUserId, 'name' => 'Maria da Silva', 'email' => 'maria@example.com']], $body);
+[$status] = call('GET', '/auth/me');
+check('/auth/me sem token dá 401', $status === 401);
+[$status] = call('GET', '/auth/me', token: 'inventado');
+check('/auth/me com token inválido dá 401', $status === 401);
+[$status] = call('GET', '/auth/me', token: $token);
+check('token de admin não vale em /auth/me', $status === 401, $status);
+[$status] = call('GET', '/admin/menus', token: $appToken);
+check('token do app não vale em /admin', $status === 401, $status);
+[$status] = call('POST', '/auth/logout', token: $token);
+check('logout do app com token de admin não derruba o admin',
+    $status === 204 && call('GET', '/admin/menus', token: $token)[0] === 200);
+
+$db->exec("UPDATE app_user_tokens SET expires_at = UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE token_hash = '" . hash('sha256', $appToken2) . "'");
+[$status] = call('GET', '/auth/me', token: $appToken2);
+check('token vencido dá 401', $status === 401, $status);
+
+[$status] = call('POST', '/auth/logout', token: $appToken);
+check('logout do app dá 204', $status === 204);
+[$status] = call('GET', '/auth/me', token: $appToken);
+check('token do app não vale mais após logout', $status === 401, $status);
+[$status] = call('POST', '/auth/logout');
+check('logout sem token também dá 204', $status === 204);
+
+echo "Contas do app: CORS\n";
+[, , $headers] = call('POST', '/auth/login', ['email' => 'x@example.com', 'password' => 'y'], origin: 'https://app.example.com', ip: '203.0.113.12');
+check('origem do app recebe CORS em /auth', ($headers['Access-Control-Allow-Origin'] ?? null) === 'https://app.example.com'
+    && str_contains($headers['Access-Control-Allow-Headers'] ?? '', 'Authorization'), $headers);
+[$status, , $headers] = call('OPTIONS', '/auth/me', origin: 'https://app.example.com');
+check('preflight de /auth/me dá 204 com CORS', $status === 204 && isset($headers['Access-Control-Allow-Origin']));
+[, , $headers] = call('GET', '/auth/me', origin: 'https://evil.example.com');
+check('origem desconhecida não recebe CORS em /auth', !isset($headers['Access-Control-Allow-Origin']), $headers);
+[, , $headers] = call('GET', '/auth/me', origin: 'https://admin.example.com');
+check('origem do admin não recebe CORS em /auth', !isset($headers['Access-Control-Allow-Origin']), $headers);
+[, , $headers] = call('GET', '/admin/menus', origin: 'https://app.example.com');
+check('origem do app não recebe CORS em /admin', !isset($headers['Access-Control-Allow-Origin']), $headers);
+$noAppOrigins = $config;
+unset($noAppOrigins['app_origins']);
+$response = App::handle($noAppOrigins, new Request('OPTIONS', '/auth/login', ['origin' => 'https://rppay.ronipaschoal.com.br'], ''), fn () => $db);
+check('sem app_origins na configuração, vale a origem de produção do app',
+    ($response->headers['Access-Control-Allow-Origin'] ?? null) === 'https://rppay.ronipaschoal.com.br');
+
+echo "Contas do app: bloqueios\n";
+for ($i = 0; $i < 5; $i++) {
+    call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'errada'], ip: "203.0.113.2$i");
+}
+[$status] = call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'senha-do-app-1'], ip: '203.0.113.30');
+check('5 senhas erradas bloqueiam a conta, mesmo de outros IPs', $status === 429, $status);
+$db->exec("UPDATE app_users SET locked_until = UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE id = $appUserId");
+[$status] = call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'senha-do-app-1'], ip: '203.0.113.30');
+check('vencido o bloqueio, a conta volta a entrar', $status === 200, $status);
+check('e o contador de falhas da conta zera',
+    (int) $db->query("SELECT failed_attempts FROM app_users WHERE id = $appUserId")->fetchColumn() === 0);
+
+$ip = '198.51.100.50';
+for ($i = 1; $i <= 10; $i++) {
+    [$status] = call('POST', '/auth/login', ['email' => "spray$i@example.com", 'password' => 'errada'], ip: $ip);
+}
+check('10 falhas de login do mesmo IP ainda dão 401', $status === 401, $status);
+[$status] = call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'senha-do-app-1'], ip: $ip);
+check('na 11ª o IP leva 429, mesmo com a senha certa', $status === 429, $status);
+check('o limite do app não bloqueia o login do admin no mesmo IP',
+    call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa'], ip: $ip)[0] === 200);
+$db->exec("UPDATE app_auth_attempts SET window_started_at = UTC_TIMESTAMP() - INTERVAL 16 MINUTE WHERE ip = '$ip' AND action = 'login'");
+[$status] = call('POST', '/auth/login', ['email' => 'maria@example.com', 'password' => 'senha-do-app-1'], ip: $ip);
+check('vencida a janela de 15 min, o IP volta a entrar', $status === 200, $status);
+
+$ip = '198.51.100.60';
+for ($i = 1; $i <= 10; $i++) {
+    [$status] = call('POST', '/auth/register', ['name' => "Pessoa $i", 'email' => "pessoa$i@example.com", 'password' => 'senha-bem-longa'], ip: $ip);
+}
+check('10 cadastros do mesmo IP são aceitos', $status === 201, $status);
+[$status, $body] = call('POST', '/auth/register', ['name' => 'Pessoa 11', 'email' => 'pessoa11@example.com', 'password' => 'senha-bem-longa'], ip: $ip);
+check('o 11º cadastro do mesmo IP leva 429', $status === 429, $body);
+check('e a conta não é criada',
+    $db->query("SELECT COUNT(*) FROM app_users WHERE email = 'pessoa11@example.com'")->fetchColumn() == 0);
+[$status] = call('POST', '/auth/register', ['name' => 'Pessoa 11', 'email' => 'pessoa11@example.com', 'password' => 'senha-bem-longa'], ip: '198.51.100.61');
+check('outro IP continua cadastrando', $status === 201, $status);
+$db->exec("UPDATE app_auth_attempts SET window_started_at = UTC_TIMESTAMP() - INTERVAL 61 MINUTE WHERE ip = '$ip' AND action = 'register'");
+[$status] = call('POST', '/auth/register', ['name' => 'Pessoa 12', 'email' => 'pessoa12@example.com', 'password' => 'senha-bem-longa'], ip: $ip);
+check('vencida a janela de 1 hora, o IP volta a cadastrar', $status === 201, $status);
+$ip = '198.51.100.70';
+for ($i = 1; $i <= 10; $i++) {
+    call('POST', '/auth/register', ['name' => 'Maria', 'email' => 'maria@example.com', 'password' => 'senha-bem-longa'], ip: $ip);
+}
+[$status] = call('POST', '/auth/register', ['name' => 'Maria', 'email' => 'maria@example.com', 'password' => 'senha-bem-longa'], ip: $ip);
+check('e-mails repetidos também gastam o limite (409 vira 429)', $status === 429, $status);
+
+$db->exec("DELETE FROM app_users WHERE id = $appUserId");
+check('excluir a conta apaga os tokens dela',
+    $db->query("SELECT COUNT(*) FROM app_user_tokens WHERE user_id = $appUserId")->fetchColumn() == 0);
 
 echo "Migrações\n";
 $realFiles = array_map('basename', glob("$migrationsDir/*.sql"));
