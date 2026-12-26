@@ -2,7 +2,7 @@
 
 **PHP + MySQL** API that stores the bottom bar items and the side menu (drawer) items of the [RP Pay](https://github.com/ronipaschoal/rppay) app. It is part of the same **personal study of Flutter and Artificial Intelligence**: it is the backend that lets the app's navigation change without publishing a new version of the app.
 
-Deployed at [`https://api.rppay.ronipaschoal.com.br`](https://api.rppay.ronipaschoal.com.br).
+Deployed at [`https://api.rppay.ronipaschoal.com.br`](https://api.rppay.ronipaschoal.com.br) (production) and [`https://dev.api.rppay.ronipaschoal.com.br`](https://dev.api.rppay.ronipaschoal.com.br) (development). See [Environments](#-environments).
 
 > 🚧 **Project in development**
 >
@@ -26,8 +26,9 @@ Currently, the project includes:
 * Per-field validation, with all errors returned together
 * Open CORS on the public routes, restricted to the configured origins on the `/admin` routes
 * Creation of the first admin through a setup route that can be turned off
+* Database migrations applied automatically on every deploy (`POST /admin/migrate`)
 * Integration tests against a test MySQL/MariaDB database
-* Automatic FTP deployment with GitHub Actions
+* Automatic FTP deployment with GitHub Actions, to production (`main`) and development (`dev`)
 
 ## 🔗 Related projects
 
@@ -54,6 +55,7 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * **`Resource`** is the CRUD base class: list (public and admin), create at the end of the list, edit, delete and reorder. Each resource (`NavigationMenus`, `DrawerItems`) only defines its table, its validation and its public JSON format.
 * **`Validator`** collects errors per field and throws a single 422 at the end.
 * **`Auth`** handles setup, login, logout and token verification.
+* **`Migrator`** applies the pending files of `api/migrations/`, in order, and records them in `schema_migrations`. **`Migrations`** is the `POST /admin/migrate` route that the deploy calls.
 
 ### Security
 
@@ -62,8 +64,8 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * Login verifies a hash even when the user doesn't exist, so the response time doesn't reveal which users exist.
 * Urls are only accepted if they are absolute `http(s)` urls, which rejects `javascript:` and the like.
 * Webview urls (the `url` of a `webview` menu and the `actionValue` of a `webview` drawer item) must also be `https` and have a host in the webview allowlist (see [Webview allowlist](#webview-allowlist)). External links (`external_link`) are opened outside the app and are not limited to that list.
-* Besides the per-user lockout, each IP may fail the login 10 times in 15 minutes (for any username, existing or not); after that the login responds 429 until the window ends. The IP is `REMOTE_ADDR` only (`X-Forwarded-For` is ignored, since anyone can send it).
-* `api/.htaccess` sends every request to `index.php`, so `src/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php` and the deploy state file (`.ftp-deploy-sync-state.json`), even without `mod_rewrite`.
+* Besides the per-user lockout, each IP may fail the login 10 times in 15 minutes (for any username, existing or not); after that the login responds 429 until the window ends. The IP is `REMOTE_ADDR` only (`X-Forwarded-For` is ignored, since anyone can send it). Wrong `/admin/migrate` tokens count in the same limit (table `login_attempts`).
+* `api/.htaccess` sends every request to `index.php`, so `src/`, `migrations/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php`, any `.sql` file and the deploy state file (`.ftp-deploy-sync-state.json`), even without `mod_rewrite`; `migrations/` also has its own `.htaccess` with `Require all denied`.
 * `api/.htaccess` also redirects HTTP to HTTPS (301, same host and path), except `/.well-known/`, so the hosting's certificate validation (AutoSSL) keeps working. And it sends these headers on every response:
 
   | Header | Value |
@@ -83,17 +85,18 @@ rppay_api/
 │   ├── .htaccess                 # HTTPS redirect, security headers, rewrites everything to index.php
 │   ├── index.php                 # Front controller: loads src/ and config.php
 │   ├── config.example.php        # Template for config.php (the real config.php is not versioned)
+│   ├── migrations/               # 🗃️ NNNN_description.sql, applied by POST /admin/migrate
+│   │   └── .htaccess             # Require all denied: the .sql files are never served
 │   └── src/
 │       ├── App.php               # Routes, CORS and error handling
-│       ├── Auth.php              # Setup, login, logout and token verification
+│       ├── Auth.php              # Setup, login, logout, token verification and per-IP limit
+│       ├── Migrator.php          # Migration runner and the /admin/migrate route
 │       ├── Http.php              # Request, Response, Router, HttpException and Database (PDO)
 │       ├── Resource.php          # Generic CRUD + Validator
 │       └── Resources.php         # NavigationMenus and DrawerItems
 │
 ├── database/
-│   ├── schema.sql                # Tables (can be run more than once)
-│   ├── seed.sql                  # Initial menus and items (the ones the app had hardcoded)
-│   └── migration-2026-12-login-attempts.sql  # Creates login_attempts on existing databases
+│   └── seed.sql                  # Initial menus and items (the ones the app had hardcoded)
 │
 ├── tests/
 │   └── run.php                   # 🧪 Integration tests
@@ -109,9 +112,10 @@ rppay_api/
 | `drawer_items` | Drawer items (`kind`, `label`, `icon`, `color`, `action`, `action_value`, `position`, `active`) |
 | `admin_users` | Admins (username, password hash, failed attempts, lockout) |
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
-| `login_attempts` | Failed logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit |
+| `login_attempts` | Failed logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
+| `schema_migrations` | Migrations already applied (`version` = file name, `applied_at`), created by the runner |
 
-`schema.sql` already creates `login_attempts`. On a database created before it existed, run `database/migration-2026-12-login-attempts.sql` (phpMyAdmin > SQL) **before** deploying the version that uses it: without the table, `POST /admin/login` fails with 500. It can be run more than once.
+The tables are created by the files in `api/migrations/` (see [Migrations](#-migrations)).
 
 ## 🌐 Routes
 
@@ -122,6 +126,7 @@ rppay_api/
 | POST | `/admin/setup` | setup token | Creates the first admin |
 | POST | `/admin/login` | – | `{username, password}` → `{token, expiresAt}` |
 | POST | `/admin/logout` | token | Invalidates the token |
+| POST | `/admin/migrate` | migration token | Applies the pending migrations (called by the deploy) |
 | GET / POST | `/admin/menus` | token | Lists everything / creates at the end |
 | PUT / DELETE | `/admin/menus/{id}` | token | Edits (full body) / deletes |
 | PUT | `/admin/menus/order` | token | `{ids: [...]}` with every id, in the new order |
@@ -202,7 +207,7 @@ mariadb -e "CREATE DATABASE rppay; CREATE DATABASE rppay_test;
   CREATE USER 'rppay'@'localhost' IDENTIFIED BY '<password>';
   GRANT ALL ON rppay.* TO 'rppay'@'localhost';
   GRANT ALL ON rppay_test.* TO 'rppay'@'localhost';"
-mariadb rppay < database/schema.sql && mariadb rppay < database/seed.sql
+cat api/migrations/*.sql | mariadb rppay && mariadb rppay < database/seed.sql
 cp api/config.example.php api/config.php   # and fill it in
 php -S 127.0.0.1:8000 -t api api/index.php
 ```
@@ -216,12 +221,14 @@ php -S 127.0.0.1:8000 -t api api/index.php
 | `db` | Database `host`, `port`, `name`, `user` and `password` |
 | `allowed_origins` | Origins allowed to call the `/admin` routes (the admin panel; in development, for example `http://localhost:8081`) |
 | `setup_token` | Only needed to create the first admin. When empty, the `/admin/setup` route responds 404 |
+| `migration_token` | Token of `POST /admin/migrate`. When empty, the route responds 404 |
+| `environment` | `production` (default) or `development`; outside production every response has `X-Robots-Tag: noindex, nofollow` |
 
 To point the app or the panel at the local API, run them with `--dart-define=API_BASE_URL=http://127.0.0.1:8000`.
 
 ## 🧪 Tests
 
-The integration tests in `tests/run.php` call `App::handle` against a test MySQL/MariaDB database. On every run, the tables of the `TEST_DB_NAME` database are dropped and recreated with `schema.sql` + `seed.sql`. That's why the database name must end in `_test`:
+The integration tests in `tests/run.php` call `App::handle` against a test MySQL/MariaDB database. On every run, **all** tables of the `TEST_DB_NAME` database are dropped and recreated by running the migrations of `api/migrations/` (with the real `Migrator`) + `seed.sql`. That's why the database name must end in `_test`:
 
 ```bash
 TEST_DB_PASSWORD=<password> php tests/run.php
@@ -229,29 +236,99 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 64 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD and logout.
+There are 98 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, migrations (runner and `/admin/migrate` route), environments and logout.
+
+## 🗃️ Migrations
+
+Every change to the database is a file in `api/migrations/`, named `NNNN_description.sql` (four digits, then lowercase letters, digits and `_`): `0001_initial.sql`, `0002_login_attempts.sql`... They are applied in name order, and each applied file is recorded in the `schema_migrations` table, so it never runs twice in the same database.
+
+The folder is inside `api/` because only `api/` is deployed. It is never served: `.htaccess` rewrites every request to `index.php`, and `migrations/.htaccess` (`Require all denied`) plus the `.sql` rule in `api/.htaccess` block it even without `mod_rewrite`.
+
+### Adding a migration
+
+1. Create the next file, for example `api/migrations/0003_app_users.sql`. One file can have several statements separated by `;`.
+2. **Additive and idempotent only**: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS` (MariaDB), new tables and columns with defaults. Nothing that drops or renames what the deployed code still uses, and nothing that fails if it runs twice.
+3. **Never edit a migration that is already in `main` or `dev`**: it has already run there. Fix it with a new file.
+4. Run the tests (they build the test database from the migrations) and open the PR.
+
+Rules of the runner:
+
+* It runs file by file and statement by statement, and **stops at the first error**: the file that failed and the following ones are not recorded, and the next call tries again from there.
+* In MySQL/MariaDB, DDL (`CREATE`, `ALTER`...) commits implicitly, so a file that fails halfway may leave its first statements applied. That is why the files must be idempotent: after the fix, running again is safe.
+* Statements are split at the `;` outside strings, backticks and comments. There is no `DELIMITER`: no procedures or triggers.
+* A lock (`GET_LOCK`) prevents two runs at the same time (the second one gets 409).
+* The new code is uploaded a few seconds before the migrations run, so a version that depends on a new table may answer 500 during that window.
+
+### `POST /admin/migrate`
+
+Requires `Authorization: Bearer <migration_token>` (the `migration_token` key of `config.php`, generated from the `MIGRATION_TOKEN` secret). Without that key, the route responds 404. It is server-to-server only: no CORS, not even for the admin origins. Wrong tokens count in the same per-IP limit as the admin login (10 in 15 minutes give 429).
+
+| Status | Body |
+| --- | --- |
+| 200 | `{"applied": ["0003_app_users.sql"], "pending": []}` |
+| 401 / 404 / 429 | `{"error": "..."}` |
+| 409 | `{"error": "Outra migração está em andamento"}` |
+| 500 | `{"error": "Falha ao aplicar a migração", "failed": "0003_app_users.sql", "applied": [...]}` (the database error only goes to the server log) |
+
+To run it manually:
+
+```bash
+curl --fail-with-body -sS -X POST https://api.rppay.ronipaschoal.com.br/admin/migrate \
+  -H "Authorization: Bearer <MIGRATION_TOKEN>"
+```
+
+The first run in production only records `0001` and `0002`: their tables already exist there.
 
 ## 🔄 CI/CD
 
-The `.github/workflows/main.yaml` workflow runs on push and pull request to `main`, and can also be run manually:
+The `.github/workflows/main.yaml` workflow runs on push and pull request to `main` and `dev`, and can also be run manually:
 
 1. **Test**: with PHP 8.1 (the minimum supported version) and a MySQL 8.0 service, runs `php -l` on every file and then `tests/run.php`.
-2. **Deploy** (only outside pull requests, after the tests): generates `api/config.php` from the repository secrets and uploads the `api/` folder via FTP, without `config.example.php`. Two deploys never run at the same time.
+2. **Deploy** (only on `main` and `dev`, outside pull requests, after the tests), in the GitHub environment of the branch (`production` or `development`):
+   1. generates `api/config.php` from the secrets and variables;
+   2. uploads the `api/` folder via FTP, without `config.example.php`;
+   3. calls `POST <API_URL>/admin/migrate` with the `MIGRATION_TOKEN` secret and prints the JSON response (never the token). It retries for about 30 seconds only on connection errors, 404 and 502–504, and fails the job on any other error. Without the `MIGRATION_TOKEN` secret the step is skipped with a warning.
 
-### GitHub Actions secrets
+   Two deploys of the same environment never run at the same time.
 
-| Secret | Example |
-| --- | --- |
-| `FTP_SERVER`, `FTP_USERNAME`, `FTP_PASSWORD` | FTP account for the `api.rppay` subdomain folder |
-| `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | Hosting MySQL database (`DB_HOST` is usually `localhost`) |
-| `ADMIN_ORIGINS` | `https://admin.rppay.ronipaschoal.com.br` (several separated by commas) |
-| `SETUP_TOKEN` | Long random text, only for creating the first admin |
+## 🌍 Environments
+
+Branch flow: `feature/*` → `dev` → `main`.
+
+| Environment | Branch | API | Admin panel | App (web) | Database |
+| --- | --- | --- | --- | --- | --- |
+| `production` | `main` | `https://api.rppay.ronipaschoal.com.br` | `https://admin.rppay.ronipaschoal.com.br` | `https://rppay.ronipaschoal.com.br` | production database |
+| `development` | `dev` | `https://dev.api.rppay.ronipaschoal.com.br` | `https://dev.admin.rppay.ronipaschoal.com.br` | `https://dev.rppay.ronipaschoal.com.br` | its own database |
+
+The deploy job uses the GitHub environment of the branch. A secret or variable defined in the environment wins over the repository one; what the environment doesn't define falls back to the repository. That's why production keeps working with the repository secrets, and development only has to define what is different. The development API answers with `X-Robots-Tag: noindex, nofollow`.
+
+### Secrets
+
+| Secret | Repository (production) | `development` environment |
+| --- | --- | --- |
+| `FTP_SERVER` | FTP host | only if different |
+| `FTP_USERNAME`, `FTP_PASSWORD` | FTP account of the `api.rppay` folder | FTP account of the `dev.api.rppay` folder |
+| `DB_HOST` | usually `localhost` | only if different |
+| `DB_NAME`, `DB_USER`, `DB_PASSWORD` | production database | development database |
+| `SETUP_TOKEN` | only for creating the first admin | only if the dev database has no admin |
+| `MIGRATION_TOKEN` | long random text | another long random text |
+| `ADMIN_ORIGINS` | `https://admin.rppay.ronipaschoal.com.br` (several separated by commas) | use the variable below |
+
+### Variables
+
+| Variable | Default (when not defined) | `development` environment |
+| --- | --- | --- |
+| `ADMIN_ORIGINS` | the `ADMIN_ORIGINS` secret | `https://dev.admin.rppay.ronipaschoal.com.br` |
+| `API_URL` | `https://api.rppay.ronipaschoal.com.br` | `https://dev.api.rppay.ronipaschoal.com.br` |
+| `FTP_SERVER_DIR` | `./` | only if the FTP account doesn't point to the subdomain folder |
+
+`environment` in `config.php` comes from the branch (`main` → `production`, otherwise `development`), not from a secret.
 
 ### First deployment
 
 1. On the hosting, create the `api.rppay.ronipaschoal.com.br` subdomain, the MySQL database and an FTP account pointing to the subdomain folder.
-2. In phpMyAdmin, run `database/schema.sql` and then `database/seed.sql`. (A database created before `login_attempts` existed only needs `database/migration-2026-12-login-attempts.sql`.)
-3. Add the secrets above and push (or run the workflow manually).
+2. Add the secrets above (including `MIGRATION_TOKEN`) and push (or run the workflow manually). The deploy creates the tables through the migrations.
+3. In phpMyAdmin, run `database/seed.sql` once.
 4. Create the admin. The username accepts 3 to 60 letters, numbers, dots, hyphens or underscores; the password needs 10 or more characters:
 
    ```bash

@@ -2,10 +2,10 @@ name: API Release
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "dev"]
 
   pull_request:
-    branches: ["main"]
+    branches: ["main", "dev"]
 
   workflow_dispatch:
 
@@ -48,11 +48,15 @@ jobs:
   deploy:
     name: 🎉 Deploy
     needs: [test]
-    if: github.event_name != 'pull_request'
+    # main -> produção, dev -> desenvolvimento; outras branches não publicam.
+    if: github.event_name != 'pull_request' && (github.ref_name == 'main' || github.ref_name == 'dev')
     runs-on: ubuntu-latest
+    # Secrets e vars do environment valem antes dos do repositório; o que o
+    # environment não define cai no do repositório (é o caso da produção).
+    environment: ${{ github.ref_name == 'main' && 'production' || 'development' }}
     # Dois pushes seguidos fariam syncs FTP sobrepostos.
     concurrency:
-      group: production-deploy
+      group: ${{ github.ref_name == 'main' && 'production' || 'development' }}-deploy
     steps:
       - uses: actions/checkout@v4
 
@@ -67,8 +71,11 @@ jobs:
           DB_NAME: ${{ secrets.DB_NAME }}
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          ADMIN_ORIGINS: ${{ secrets.ADMIN_ORIGINS }}
+          # Var do environment ou, na produção de hoje, o secret do repositório.
+          ADMIN_ORIGINS: ${{ vars.ADMIN_ORIGINS || secrets.ADMIN_ORIGINS }}
           SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+          MIGRATION_TOKEN: ${{ secrets.MIGRATION_TOKEN }}
+          APP_ENV: ${{ github.ref_name == 'main' && 'production' || 'development' }}
         run: |
           php -r '
             $config = [
@@ -81,6 +88,8 @@ jobs:
               ],
               "allowed_origins" => array_values(array_filter(array_map("trim", explode(",", (string) getenv("ADMIN_ORIGINS"))))),
               "setup_token" => (string) getenv("SETUP_TOKEN"),
+              "migration_token" => (string) getenv("MIGRATION_TOKEN"),
+              "environment" => getenv("APP_ENV"),
             ];
             file_put_contents("api/config.php", "<?php\n\nreturn " . var_export($config, true) . ";\n");
           '
@@ -93,6 +102,34 @@ jobs:
           server: ${{ secrets.FTP_SERVER }}
           username: ${{ secrets.FTP_USERNAME }}
           password: ${{ secrets.FTP_PASSWORD }}
-          server-dir: ./
+          server-dir: ${{ vars.FTP_SERVER_DIR || './' }}
           exclude: |
             config.example.php
+
+      # Aplica as migrações de api/migrations/ que ainda não rodaram neste
+      # banco. Vem depois do sync: a rota e os .sql novos já estão no servidor.
+      - name: 🗃️ Migrate database
+        env:
+          MIGRATION_TOKEN: ${{ secrets.MIGRATION_TOKEN }}
+          API_URL: ${{ vars.API_URL || 'https://api.rppay.ronipaschoal.com.br' }}
+        run: |
+          if [ -z "$MIGRATION_TOKEN" ]; then
+            echo "::warning::Secret MIGRATION_TOKEN não definido: as migrações NÃO foram aplicadas."
+            exit 0
+          fi
+          out="$RUNNER_TEMP/migrate.json"
+          for attempt in 1 2 3 4 5 6; do
+            rm -f "$out"
+            status=$(curl --fail-with-body -sS --max-time 60 -o "$out" -w '%{http_code}' \
+              -X POST "$API_URL/admin/migrate" \
+              -H "Authorization: Bearer $MIGRATION_TOKEN") || true
+            echo "Tentativa $attempt: HTTP $status"
+            cat "$out" 2>/dev/null; echo
+            [ "$status" = "200" ] && exit 0
+            # Só repete o que pode ser propagação (rota ainda não publicada,
+            # servidor fora). 401/429/500 não melhoram tentando de novo, e
+            # cada 401 conta no limite por IP.
+            case "$status" in 000|404|502|503|504) sleep 5 ;; *) break ;; esac
+          done
+          echo "::error::A migração falhou (HTTP $status); veja a resposta acima."
+          exit 1

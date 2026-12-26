@@ -1,7 +1,5 @@
--- Migração: limite de tentativas de login por IP.
--- Rode no banco de produção (phpMyAdmin > SQL) ANTES do deploy da versão
--- que usa a tabela; sem ela o POST /admin/login dá erro 500.
--- Pode ser executada mais de uma vez.
+-- Limite de tentativas de login por IP (já aplicada à mão em produção; aqui
+-- é só marcada como aplicada).
 
 CREATE TABLE IF NOT EXISTS login_attempts (
     -- REMOTE_ADDR; 45 cabe um IPv6 completo.

@@ -30,7 +30,8 @@ Options -Indexes
     Header always set Strict-Transport-Security "max-age=31536000" "expr=%{HTTPS} == 'on'"
 </IfModule>
 
-# Arquivos que nunca devem ser baixados, mesmo sem mod_rewrite.
-<FilesMatch "^(config\.php|config\.example\.php|\.ftp-deploy-sync-state\.json)$">
+# Arquivos que nunca devem ser baixados, mesmo sem mod_rewrite. As
+# migrações (.sql) também têm o próprio migrations/.htaccess.
+<FilesMatch "^(config\.php|config\.example\.php|\.ftp-deploy-sync-state\.json|.*\.sql)$">
     Require all denied
 </FilesMatch>

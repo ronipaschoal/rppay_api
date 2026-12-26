@@ -153,8 +153,11 @@ final class Auth
             ->execute([$attempts, $userId]);
     }
 
-    /** Se o [ip] já errou o login demais na janela atual. */
-    private function ipBlocked(string $ip): bool
+    /**
+     * Se o [ip] já errou demais na janela atual. Também usado pelo
+     * POST /admin/migrate, que divide a mesma contagem.
+     */
+    public function ipBlocked(string $ip): bool
     {
         $stmt = $this->db->prepare(
             'SELECT failed_attempts FROM login_attempts
@@ -169,7 +172,7 @@ final class Auth
      * vencida, a próxima falha recomeça a contagem. Um login certo não zera
      * o contador, senão quem tem uma conta poderia testar senhas de outras.
      */
-    private function registerIpFailure(string $ip): void
+    public function registerIpFailure(string $ip): void
     {
         $expired = 'window_started_at <= UTC_TIMESTAMP() - INTERVAL ' . self::IP_WINDOW_MINUTES . ' MINUTE';
         // failed_attempts vem antes: o segundo IF ainda vê a janela antiga.
