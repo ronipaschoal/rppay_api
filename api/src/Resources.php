@@ -27,7 +27,7 @@ final class NavigationMenus extends Resource
             'icon' => $v->identifier('icon', 40),
             // Só o campo do tipo escolhido é gravado; o outro fica NULL.
             'route' => $type === 'page' ? $v->identifier('route', 60) : null,
-            'url' => $type === 'webview' ? $v->url('url') : null,
+            'url' => $type === 'webview' ? $v->webviewUrl('url') : null,
         ];
         $v->check();
         return $columns;
@@ -83,7 +83,8 @@ final class DrawerItems extends Resource
             $action = $columns['action'] = $v->enum('action', self::ACTIONS);
             $columns['action_value'] = match ($action) {
                 'tab' => $v->identifier('actionValue', 60),
-                'webview', 'external_link' => $v->url('actionValue'),
+                'webview' => $v->webviewUrl('actionValue'),
+                'external_link' => $v->url('actionValue'),
                 'snackbar' => $v->text('actionValue', 200),
                 default => null,
             };
