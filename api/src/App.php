@@ -10,8 +10,9 @@ final class App
      * Rotas:
      *
      * Públicas (lidas pelo app):
-     *   GET  /menus                 menus ativos da barra inferior
-     *   GET  /drawer-items          itens ativos do menu lateral
+     *   GET  /menus                 menus ativos e publicados da barra inferior
+     *   GET  /drawer-items          itens ativos e publicados do menu lateral
+     *   (com ?preview=<token>, a versão em rascunho; token inválido dá 401)
      *
      * Usuários do app (contas separadas dos admins):
      *   POST /auth/register        {name, email, password} -> {token, expiresAt, user}
@@ -25,9 +26,12 @@ final class App
      *                               migration_token; chamada pelo deploy)
      *   POST /admin/login           {username, password} -> {token, expiresAt}
      *   POST /admin/logout
-     *   GET|POST       /admin/menus            listar | criar
-     *   PUT|DELETE     /admin/menus/{id}       editar | excluir
-     *   PUT            /admin/menus/order      {ids: [...]} reordena
+     *   POST /admin/preview-token   {token, expiresAt} para o simulador (1 hora)
+     *   GET|POST       /admin/menus            listar | criar (rascunho)
+     *   PUT|DELETE     /admin/menus/{id}       editar | excluir (rascunho)
+     *   PUT            /admin/menus/order      {ids: [...]} reordena (rascunho)
+     *   POST           /admin/menus/{id}/publish  publica o rascunho do item
+     *   POST           /admin/menus/{id}/discard  descarta o rascunho do item
      *   (as mesmas rotas existem em /admin/drawer-items)
      */
     public static function router(\PDO $db, array $config): Router
@@ -59,9 +63,14 @@ final class App
         );
         $router->add('POST', '/admin/migrate', $migrations->migrate(...));
 
+        $previewTokens = new PreviewTokens($db);
+        $router->add('POST', '/admin/preview-token', function (Request $request) use ($auth, $previewTokens) {
+            return $previewTokens->create($request, $auth->requireUser($request));
+        });
+
         $resources = [
-            'menus' => new NavigationMenus($db),
-            'drawer-items' => new DrawerItems($db),
+            'menus' => new NavigationMenus($db, $previewTokens),
+            'drawer-items' => new DrawerItems($db, $previewTokens),
         ];
         foreach ($resources as $path => $resource) {
             $router->add('GET', "/$path", $resource->listPublic(...));
@@ -71,6 +80,8 @@ final class App
             $router->add('PUT', "/admin/$path/order", $admin($resource->reorder(...)));
             $router->add('PUT', "/admin/$path/{id}", $admin($resource->update(...)));
             $router->add('DELETE', "/admin/$path/{id}", $admin($resource->delete(...)));
+            $router->add('POST', "/admin/$path/{id}/publish", $admin($resource->publish(...)));
+            $router->add('POST', "/admin/$path/{id}/discard", $admin($resource->discard(...)));
         }
 
         return $router;

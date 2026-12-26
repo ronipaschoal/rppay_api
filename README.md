@@ -14,7 +14,7 @@ The API has three kinds of routes:
 
 * **Public** (read-only, read by the app): the active bottom bar menus and the active drawer items, in order.
 * **App accounts** (`/auth`, used by the app): registration, login, current user and logout of the app's end users. These accounts are completely separate from the admins.
-* **Admin** (login required, used by the admin panel): create, edit, delete, activate/deactivate and reorder those items.
+* **Admin** (login required, used by the admin panel): create, edit, delete, activate/deactivate and reorder those items, as **drafts** that are published item by item.
 
 Currently, the project includes:
 
@@ -25,6 +25,8 @@ Currently, the project includes:
 * Per-IP limits: 10 failed logins per 15 minutes, and 10 registrations per hour
 * Webview urls only accepted if they are `https` and from a domain the app opens
 * Full CRUD and reordering for menus and drawer items
+* Drafts: admin changes only reach the app after each item is published (see [Drafts and publishing](#-drafts-and-publishing))
+* Read-only preview tokens (1 hour) so the admin simulator can show the draft version
 * Per-field validation, with all errors returned together
 * Open CORS on the public routes, restricted to the configured origins on the `/admin` and `/auth` routes
 * Creation of the first admin through a setup route that can be turned off
@@ -54,10 +56,11 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 
 * **`App`** builds the router, handles CORS and turns exceptions into JSON responses. Unexpected errors go only to the server log; the response carries just `Erro interno` ("internal error").
 * **`Router`** matches method + path; `{id}` only accepts numeric ids. A known path with the wrong method gives 405, an unknown path gives 404.
-* **`Resource`** is the CRUD base class: list (public and admin), create at the end of the list, edit, delete and reorder. Each resource (`NavigationMenus`, `DrawerItems`) only defines its table, its validation and its public JSON format.
+* **`Resource`** is the CRUD base class: list (public and admin), create at the end of the list, edit, delete, reorder, publish and discard, all on drafts. Each resource (`NavigationMenus`, `DrawerItems`) only defines its table, its validation and its public JSON format.
 * **`Validator`** collects errors per field and throws a single 422 at the end.
 * **`Auth`** handles admin setup, login, logout and token verification.
 * **`AppAuth`** does the same for the app's end users: registration, login, current user and logout, with its own tables. An admin token is not accepted on `/auth` and an app token is not accepted on `/admin`.
+* **`PreviewTokens`** creates and checks the simulator's preview tokens.
 * **`Migrator`** applies the pending files of `api/migrations/`, in order, and records them in `schema_migrations`. **`Migrations`** is the `POST /admin/migrate` route that the deploy calls.
 
 ### Security
@@ -97,6 +100,7 @@ rppay_api/
 │       ├── AppAuth.php           # App users: registration, login, current user and logout
 │       ├── Migrator.php          # Migration runner and the /admin/migrate route
 │       ├── Http.php              # Request, Response, Router, HttpException and Database (PDO)
+│       ├── Preview.php           # Preview tokens of the admin simulator
 │       ├── Resource.php          # Generic CRUD + Validator
 │       └── Resources.php         # NavigationMenus and DrawerItems
 │
@@ -113,8 +117,10 @@ rppay_api/
 
 | Table | Contents |
 | ----- | -------- |
-| `navigation_menus` | Bottom bar menus (`type`, `label`, `icon`, `route`, `url`, `position`, `active`) |
-| `drawer_items` | Drawer items (`kind`, `label`, `icon`, `color`, `action`, `action_value`, `position`, `active`) |
+| `navigation_menus` | Bottom bar menus (`type`, `label`, `icon`, `route`, `url`, `position`, `active`): the **published** version |
+| `drawer_items` | Drawer items (`kind`, `label`, `icon`, `color`, `action`, `action_value`, `position`, `active`): the **published** version |
+| `item_drafts` | Pending changes of both tables (`resource`, `item_id`, `status` = `new`/`modified`/`deleted`, `data` = the draft columns in JSON) |
+| `preview_tokens` | Preview tokens of the admin simulator (SHA-256 only), valid for 1 hour |
 | `admin_users` | Admins (username, password hash, failed attempts, lockout) |
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
 | `app_users` | App end users (name, email in lowercase and unique, password hash, failed attempts, lockout) |
@@ -129,8 +135,8 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 
 | Method | Route | Auth | Description |
 | --- | --- | --- | --- |
-| GET | `/menus` | – | Active bottom bar menus, in order |
-| GET | `/drawer-items` | – | Active drawer items, in order |
+| GET | `/menus` | – | Active published bottom bar menus, in order (`?preview=<token>`: the draft version) |
+| GET | `/drawer-items` | – | Active published drawer items, in order (`?preview=<token>`: the draft version) |
 | POST | `/auth/register` | – | `{name, email, password}` → 201 `{token, expiresAt, user}` |
 | POST | `/auth/login` | – | `{email, password}` → `{token, expiresAt, user}` |
 | GET | `/auth/me` | app token | `{user}` of the token |
@@ -139,9 +145,12 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 | POST | `/admin/login` | – | `{username, password}` → `{token, expiresAt}` |
 | POST | `/admin/logout` | token | Invalidates the token |
 | POST | `/admin/migrate` | migration token | Applies the pending migrations (called by the deploy) |
-| GET / POST | `/admin/menus` | token | Lists everything / creates at the end |
-| PUT / DELETE | `/admin/menus/{id}` | token | Edits (full body) / deletes |
-| PUT | `/admin/menus/order` | token | `{ids: [...]}` with every id, in the new order |
+| POST | `/admin/preview-token` | token | `{token, expiresAt}` for the simulator (201, valid for 1 hour) |
+| GET / POST | `/admin/menus` | token | Lists everything (with drafts) / creates at the end (as a draft) |
+| PUT / DELETE | `/admin/menus/{id}` | token | Edits (full body) / deletes, in the draft |
+| PUT | `/admin/menus/order` | token | `{ids: [...]}` with every id, in the new order (draft) |
+| POST | `/admin/menus/{id}/publish` | token | Publishes the item's draft |
+| POST | `/admin/menus/{id}/discard` | token | Discards the item's draft |
 
 The `/admin/drawer-items...` routes are the same as the `/admin/menus...` ones.
 
@@ -194,7 +203,44 @@ Actions: `tab` (route of a tab), `webview` (url opened in the app), `external_li
 
 The color is optional (on `item` and `section`), in `#RRGGBB` format, and is stored in uppercase. Urls may contain placeholders such as `{user.firstName}`, which the app replaces with the user's data.
 
-In the admin routes, each item also has `id`, `position` and `active`.
+In the admin routes, each item also has `id`, `position` and `active`, plus the draft fields (see below).
+
+## 📝 Drafts and publishing
+
+The columns of `navigation_menus` and `drawer_items` are the **published** version, the one the app reads. Everything the admin does (create, edit, delete, activate/deactivate, reorder) only changes the **draft**, stored in `item_drafts`. Each item is then published (or its draft discarded) on its own.
+
+| `status` | Meaning | `published` | `draft` | Public routes |
+| --- | --- | --- | --- | --- |
+| `published` | No pending change | object | `null` | show the item |
+| `new` | Created in the admin, never published | `null` | object | **don't** show it |
+| `modified` | Published, with pending changes | object | object | show the published version |
+| `deleted` | Deletion pending | object | `null` | still show the item |
+
+Admin item (`GET /admin/menus`, and the body of create, edit, publish and discard):
+
+```json
+{
+  "id": 1, "type": "page", "label": "Início", "icon": "home", "route": "home", "position": 0, "active": true,
+  "status": "modified",
+  "published": {"type": "page", "label": "Home", "icon": "home", "route": "home", "position": 0, "active": true},
+  "draft": {"type": "page", "label": "Início", "icon": "home", "route": "home", "position": 0, "active": true}
+}
+```
+
+The top-level fields are the draft values (what will be published); for `deleted` and `published` items they are the published values. `published` and `draft` have the same fields, without `id`. The admin list is in the draft order.
+
+Rules:
+
+* **Create** inserts the row with `status: new`; the app doesn't see it until it is published.
+* **Edit** validates the body like before (including the webview allowlist) and saves it as the draft. If the draft becomes equal to the published version, the draft is dropped (`published` again). Editing an item with a pending deletion gives 409.
+* **Delete** of a `new` item removes it at once; of a published item, sets `status: deleted` (the app keeps showing it). Deleting again responds 204.
+* **Reorder** saves the new `position` in the draft of each item whose position changed (sending the same order changes nothing; items with a pending deletion are skipped). Publishing an item applies only its own position, so until every moved item is published two items may have the same position: ties are broken by `id`.
+* **Publish** (`POST .../{id}/publish`): `new`/`modified` → the draft columns become the published ones (200 with the item); `deleted` → the row is removed (204). Without a draft: 409.
+* **Discard** (`POST .../{id}/discard`): `modified`/`deleted` → back to the published version (200 with the item); `new` → the item is removed (204). Without a draft: 409.
+
+### Preview (admin simulator)
+
+`POST /admin/preview-token` (admin token) returns `{"token": "<64 hex>", "expiresAt": "2027-01-01T13:00:00Z"}` (201). The token only reads: with it, `GET /menus?preview=<token>` and `GET /drawer-items?preview=<token>` return, in the same public format, the **draft** version (drafts applied, new items included, pending deletions and inactive items left out, in the draft order). A missing, unknown or expired token gives **401** (`Pré-visualização expirada`): it never falls back to the published version silently. The CORS of these routes stays open. Only the SHA-256 is stored, and expired tokens are removed when a new one is created.
 
 ## 🛠️ Technologies
 
@@ -265,7 +311,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 146 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
+There are 204 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
@@ -310,6 +356,8 @@ curl --fail-with-body -sS -X POST https://api.rppay.ronipaschoal.com.br/admin/mi
 The empty JSON body is required: the hosting's ModSecurity rejects a `POST` without a body with 406.
 
 The first run in production only records `0001` and `0002` (their tables already exist there) and creates the app account tables of `0003`.
+
+`0004_drafts.sql` only creates the `item_drafts` and `preview_tokens` tables: the existing items stay published and the app sees no change.
 
 ## 🔄 CI/CD
 
