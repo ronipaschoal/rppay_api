@@ -240,7 +240,7 @@ Rules:
 
 ### Preview (admin simulator)
 
-`POST /admin/preview-token` (admin token) returns `{"token": "<64 hex>", "expiresAt": "2027-01-01T13:00:00Z"}` (201). The token only reads: with it, `GET /menus?preview=<token>` and `GET /drawer-items?preview=<token>` return, in the same public format, the **draft** version (drafts applied, new items included, pending deletions and inactive items left out, in the draft order). A missing, unknown or expired token gives **401** (`Pré-visualização expirada`): it never falls back to the published version silently. The CORS of these routes stays open. Only the SHA-256 is stored, and expired tokens are removed when a new one is created.
+`POST /admin/preview-token` (admin token) returns `{"token": "<64 hex>", "expiresAt": "2027-01-01T13:00:00Z"}` (201). The token only reads: with it, `GET /menus?preview=<token>` and `GET /drawer-items?preview=<token>` return, in the same public format, the **draft** version (drafts applied, new items included, pending deletions and inactive items left out, in the draft order). A missing, unknown or expired token gives **401** (`Pré-visualização expirada`): it never falls back to the published version silently. The CORS of these routes stays open. Only the SHA-256 is stored, and expired tokens are removed when a new one is created. Since the tokens live in the database, a token only works on the API that created it: the production admin previews the production app and the dev admin the dev app.
 
 ## 🛠️ Technologies
 
@@ -311,7 +311,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 204 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
+There are 204 checks (all passing in CI), in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
@@ -321,7 +321,7 @@ The folder is inside `api/` because only `api/` is deployed. It is never served:
 
 ### Adding a migration
 
-1. Create the next file, for example `api/migrations/0004_description.sql`. One file can have several statements separated by `;`.
+1. Create the next file, for example `api/migrations/0005_description.sql` (today the last one is `0004_drafts.sql`). One file can have several statements separated by `;`.
 2. **Additive and idempotent only**: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS` (MariaDB), new tables and columns with defaults. Nothing that drops or renames what the deployed code still uses, and nothing that fails if it runs twice.
 3. **Never edit a migration that is already in `main` or `dev`**: it has already run there. Fix it with a new file.
 4. Run the tests (they build the test database from the migrations) and open the PR.
