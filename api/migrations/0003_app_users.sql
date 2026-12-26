@@ -1,7 +1,5 @@
--- Migração: contas dos usuários do app (POST /auth/register, /auth/login...).
--- Rode no banco de produção (phpMyAdmin > SQL) ANTES do deploy da versão
--- que usa as tabelas; sem elas as rotas /auth dão erro 500.
--- Pode ser executada mais de uma vez.
+-- Contas dos usuários do app (POST /auth/register, /auth/login...): sem
+-- estas tabelas as rotas /auth dão erro 500.
 
 -- Contas dos usuários do app (clientes), separadas de admin_users.
 CREATE TABLE IF NOT EXISTS app_users (

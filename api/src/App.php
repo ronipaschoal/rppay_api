@@ -21,6 +21,8 @@ final class App
      *
      * Admin:
      *   POST /admin/setup           cria o primeiro admin (precisa do setup_token)
+     *   POST /admin/migrate         aplica as migrações pendentes (precisa do
+     *                               migration_token; chamada pelo deploy)
      *   POST /admin/login           {username, password} -> {token, expiresAt}
      *   POST /admin/logout
      *   GET|POST       /admin/menus            listar | criar
@@ -48,6 +50,14 @@ final class App
         $router->add('POST', '/admin/setup', $auth->setup(...));
         $router->add('POST', '/admin/login', $auth->login(...));
         $router->add('POST', '/admin/logout', $auth->logout(...));
+
+        $migrations = new Migrations(
+            // migrations_dir só existe para os testes.
+            new Migrator($db, $config['migrations_dir'] ?? __DIR__ . '/../migrations'),
+            $auth,
+            $config['migration_token'] ?? null,
+        );
+        $router->add('POST', '/admin/migrate', $migrations->migrate(...));
 
         $resources = [
             'menus' => new NavigationMenus($db),
@@ -99,6 +109,10 @@ final class App
         }
 
         $response->headers += $cors + ['Cache-Control' => 'no-store'];
+        // Ambiente de desenvolvimento (dev.api...): fora dos buscadores.
+        if (($config['environment'] ?? 'production') !== 'production') {
+            $response->headers['X-Robots-Tag'] = 'noindex, nofollow';
+        }
         return $response;
     }
 
@@ -110,6 +124,7 @@ final class App
      * Rotas /admin só as origens de `allowed_origins` na configuração, e
      * rotas /auth (contas do app) só as de `app_origins`. O app no celular
      * não manda Origin e não depende de CORS.
+     * /admin/migrate é chamada só de servidor a servidor: nunca tem CORS.
      *
      * @return array<string, string>
      */
@@ -131,7 +146,7 @@ final class App
         if ($allowed === null) {
             return ['Access-Control-Allow-Origin' => '*'] + $headers;
         }
-        if ($origin !== null && in_array($origin, $allowed, true)) {
+        if ($request->path !== '/admin/migrate' && $origin !== null && in_array($origin, $allowed, true)) {
             return ['Access-Control-Allow-Origin' => $origin] + $headers;
         }
         return ['Vary' => 'Origin'];

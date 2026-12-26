@@ -1,7 +1,8 @@
 <?php
 
 // Testes de integração: chamam App::handle contra um MySQL/MariaDB de teste,
-// recriado do zero com database/schema.sql + seed.sql a cada execução.
+// recriado do zero com as migrações de api/migrations + database/seed.sql a
+// cada execução.
 //
 //   TEST_DB_HOST=127.0.0.1 TEST_DB_NAME=rppay_test TEST_DB_USER=rppay \
 //   TEST_DB_PASSWORD=... php tests/run.php
@@ -15,6 +16,7 @@ namespace RpPay;
 require __DIR__ . '/../api/src/Http.php';
 require __DIR__ . '/../api/src/Auth.php';
 require __DIR__ . '/../api/src/AppAuth.php';
+require __DIR__ . '/../api/src/Migrator.php';
 require __DIR__ . '/../api/src/Resource.php';
 require __DIR__ . '/../api/src/Resources.php';
 require __DIR__ . '/../api/src/App.php';
@@ -35,11 +37,18 @@ $config = [
     'allowed_origins' => ['https://admin.example.com'],
     'app_origins' => ['https://app.example.com'],
     'setup_token' => 'setup-secret',
+    'migration_token' => 'migration-secret',
 ];
+$migrationsDir = __DIR__ . '/../api/migrations';
 
 $db = Database::connect($dbConfig);
-$db->exec('DROP TABLE IF EXISTS app_auth_attempts, app_user_tokens, app_users, login_attempts, admin_tokens, admin_users, drawer_items, navigation_menus');
-$db->exec((string) file_get_contents(__DIR__ . '/../database/schema.sql'));
+// Todas as tabelas do banco de teste, inclusive as de migrações novas.
+$db->exec('SET FOREIGN_KEY_CHECKS = 0');
+foreach ($db->query('SHOW TABLES')->fetchAll(\PDO::FETCH_COLUMN) as $table) {
+    $db->exec("DROP TABLE `$table`");
+}
+$db->exec('SET FOREIGN_KEY_CHECKS = 1');
+$initialMigrations = (new Migrator($db, $migrationsDir))->migrate();
 $db->exec((string) file_get_contents(__DIR__ . '/../database/seed.sql'));
 
 /** @return array{int, mixed, array<string, string>} status, corpo, headers */
@@ -377,6 +386,152 @@ check('e-mails repetidos também gastam o limite (409 vira 429)', $status === 42
 $db->exec("DELETE FROM app_users WHERE id = $appUserId");
 check('excluir a conta apaga os tokens dela',
     $db->query("SELECT COUNT(*) FROM app_user_tokens WHERE user_id = $appUserId")->fetchColumn() == 0);
+
+echo "Migrações\n";
+$realFiles = array_map('basename', glob("$migrationsDir/*.sql"));
+sort($realFiles);
+check('banco vazio recebe todas as migrações, em ordem', $initialMigrations === $realFiles
+    && array_slice($realFiles, 0, 2) === ['0001_initial.sql', '0002_login_attempts.sql'], $initialMigrations);
+check('cada uma fica registrada em schema_migrations',
+    $db->query('SELECT version FROM schema_migrations ORDER BY version')->fetchAll(\PDO::FETCH_COLUMN) === $realFiles);
+check('rodar de novo não aplica nada', (new Migrator($db, $migrationsDir))->migrate() === []);
+// Produção: as tabelas já existem, mas schema_migrations ainda não.
+$menusBefore = $db->query('SELECT COUNT(*) FROM navigation_menus')->fetchColumn();
+$db->exec('DROP TABLE schema_migrations');
+check('com as tabelas já criadas (produção), só marca como aplicadas',
+    (new Migrator($db, $migrationsDir))->migrate() === $realFiles
+    && $db->query('SELECT COUNT(*) FROM navigation_menus')->fetchColumn() === $menusBefore);
+
+check('divide comandos fora de strings e comentários', Migrator::statements(
+    "-- comentário; com ponto e vírgula\nCREATE TABLE a (x TEXT DEFAULT 'a;b'); # outro; comentário\n"
+    . "INSERT INTO a VALUES ('it''s; \\' ok'), (\"c;d\") /* bloco; */ ;\n;\n-- fim sem comando"
+) === [
+    // Os comentários ficam no comando; o que importa é onde ele é dividido.
+    "-- comentário; com ponto e vírgula\nCREATE TABLE a (x TEXT DEFAULT 'a;b')",
+    "# outro; comentário\nINSERT INTO a VALUES ('it''s; \\' ok'), (\"c;d\") /* bloco; */",
+]);
+check('último comando sem ; também vale', Migrator::statements("SELECT 1;\nSELECT 2\n") === ['SELECT 1', 'SELECT 2']);
+
+// Um diretório de mentira: as reais + 0090 (vários comandos), 0091 (quebra
+// no 2º comando) e 0092 (não pode rodar).
+$fakeDir = sys_get_temp_dir() . '/rppay_migrations_' . bin2hex(random_bytes(4));
+mkdir($fakeDir);
+foreach ($realFiles as $file) {
+    copy("$migrationsDir/$file", "$fakeDir/$file");
+}
+$db->exec('DROP TABLE IF EXISTS test_mig_a, test_mig_b, test_mig_c');
+file_put_contents("$fakeDir/0090_multi.sql", "-- vários comandos\nCREATE TABLE IF NOT EXISTS test_mig_a (v VARCHAR(20));\nINSERT INTO test_mig_a VALUES ('x;y');\nINSERT INTO test_mig_a VALUES ('z');\n");
+file_put_contents("$fakeDir/0091_broken.sql", "CREATE TABLE IF NOT EXISTS test_mig_b (v INT);\nINSERT INTO tabela_que_nao_existe VALUES (1);\n");
+file_put_contents("$fakeDir/0092_after.sql", "CREATE TABLE IF NOT EXISTS test_mig_c (v INT);\n");
+$fakeConfig = ['migrations_dir' => $fakeDir] + $config;
+$callFake = function (string $token = 'migration-secret') use ($fakeConfig, $db): array {
+    $response = App::handle($fakeConfig, new Request('POST', '/admin/migrate', ['authorization' => "Bearer $token"], '', '192.0.2.50'), fn () => $db);
+    return [$response->status, json_decode(json_encode($response->body), true)];
+};
+
+$logFile = "$fakeDir/error.log";
+$previousLog = ini_set('error_log', $logFile);
+[$status, $body] = $callFake();
+ini_set('error_log', (string) $previousLog);
+check('para na primeira que falha e diz qual foi', $status === 500 && $body === [
+    'error' => 'Falha ao aplicar a migração', 'failed' => '0091_broken.sql', 'applied' => ['0090_multi.sql'],
+], $body);
+check('a resposta não vaza o SQL nem o erro do banco', !str_contains(json_encode($body), 'tabela_que_nao_existe'));
+check('o erro do banco vai para o log', str_contains((string) @file_get_contents($logFile), 'tabela_que_nao_existe'));
+check('arquivo com vários comandos roda inteiro',
+    $db->query('SELECT GROUP_CONCAT(v ORDER BY v) FROM test_mig_a')->fetchColumn() === 'x;y,z');
+$versions = $db->query('SELECT version FROM schema_migrations')->fetchAll(\PDO::FETCH_COLUMN);
+check('a que falhou e as seguintes não ficam registradas',
+    in_array('0090_multi.sql', $versions, true) && !in_array('0091_broken.sql', $versions, true)
+    && !in_array('0092_after.sql', $versions, true), $versions);
+check('a seguinte não roda', $db->query("SHOW TABLES LIKE 'test_mig_c'")->fetchColumn() === false);
+
+file_put_contents("$fakeDir/0091_broken.sql", "CREATE TABLE IF NOT EXISTS test_mig_b (v INT);\nINSERT INTO test_mig_b VALUES (1);\n");
+[$status, $body] = $callFake();
+check('corrigida, roda dali em diante', $status === 200
+    && $body === ['applied' => ['0091_broken.sql', '0092_after.sql'], 'pending' => []], $body);
+[$status, $body] = $callFake();
+check('e na próxima chamada não há nada pendente', $status === 200 && $body === ['applied' => [], 'pending' => []], $body);
+
+file_put_contents("$fakeDir/0092_duplicado.sql", "SELECT 1;\n");
+$error = null;
+try {
+    (new Migrator($db, $fakeDir))->files();
+} catch (\RuntimeException $e) {
+    $error = $e->getMessage();
+}
+check('dois arquivos com o mesmo número são recusados', $error === 'Duas migrações com o número 0092', $error);
+unlink("$fakeDir/0092_duplicado.sql");
+
+$other = Database::connect($dbConfig);
+$other->query("SELECT GET_LOCK('rppay_migrations', 0)");
+$error = null;
+try {
+    (new Migrator($db, $fakeDir, 0))->migrate();
+} catch (HttpException $e) {
+    $error = $e->status;
+}
+check('duas execuções ao mesmo tempo: a segunda leva 409', $error === 409, $error);
+$other->query("SELECT RELEASE_LOCK('rppay_migrations')");
+
+$db->exec('DROP TABLE test_mig_a, test_mig_b, test_mig_c');
+$db->exec("DELETE FROM schema_migrations WHERE version LIKE '009%'");
+array_map('unlink', glob("$fakeDir/*"));
+rmdir($fakeDir);
+
+echo "Rota /admin/migrate\n";
+$ip = '198.51.100.90';
+[$status, $body] = call('POST', '/admin/migrate', ip: $ip);
+check('sem token dá 401', $status === 401, $body);
+[$status] = call('POST', '/admin/migrate', token: 'errado', ip: $ip);
+check('token errado dá 401', $status === 401);
+[$status] = call('POST', '/admin/migrate', token: $token, ip: $ip);
+check('token de admin não serve', $status === 401);
+[$status, $body, $headers] = call('POST', '/admin/migrate', token: 'migration-secret', origin: 'https://admin.example.com', ip: $ip);
+check('token certo dá 200 sem nada pendente', $status === 200 && $body === ['applied' => [], 'pending' => []], $body);
+check('nem a origem do admin recebe CORS', !isset($headers['Access-Control-Allow-Origin']), $headers);
+[$status, , $headers] = call('OPTIONS', '/admin/migrate', origin: 'https://admin.example.com');
+check('preflight também não', !isset($headers['Access-Control-Allow-Origin']), $headers);
+[$status] = call('GET', '/admin/migrate', token: 'migration-secret');
+check('GET dá 405', $status === 405);
+foreach (['', null] as $value) {
+    $response = App::handle(['migration_token' => $value] + $config, new Request('POST', '/admin/migrate', ['authorization' => 'Bearer '], '', $ip), fn () => $db);
+    check('sem migration_token configurado, a rota dá 404 (' . var_export($value, true) . ')', $response->status === 404);
+}
+$noToken = $config;
+unset($noToken['migration_token']);
+check('e sem a chave também', App::handle($noToken, new Request('POST', '/admin/migrate', [], '', $ip), fn () => $db)->status === 404);
+
+$ip = '198.51.100.91';
+for ($i = 0; $i < 10; $i++) {
+    [$status] = call('POST', '/admin/migrate', token: "errado$i", ip: $ip);
+}
+check('10 tokens errados do mesmo IP ainda dão 401', $status === 401, $status);
+[$status] = call('POST', '/admin/migrate', token: 'migration-secret', ip: $ip);
+check('no 11º o IP leva 429, mesmo com o token certo', $status === 429, $status);
+[$status] = call('POST', '/admin/login', ['username' => 'roni', 'password' => 'senha-bem-longa'], ip: $ip);
+check('o limite é o mesmo do login do admin', $status === 429, $status);
+[$status] = call('POST', '/admin/migrate', token: 'migration-secret', ip: '198.51.100.92');
+check('outro IP continua migrando', $status === 200, $status);
+
+// Banco vazio: login_attempts ainda não existe e a rota precisa funcionar.
+$db->exec('RENAME TABLE login_attempts TO login_attempts_backup');
+$db->exec("DELETE FROM schema_migrations WHERE version = '0002_login_attempts.sql'");
+[$status] = call('POST', '/admin/migrate', token: 'errado', ip: $ip);
+check('sem login_attempts (banco novo), token errado ainda dá 401', $status === 401, $status);
+[$status, $body] = call('POST', '/admin/migrate', token: 'migration-secret', ip: $ip);
+check('e o token certo cria a tabela', $status === 200 && $body['applied'] === ['0002_login_attempts.sql']
+    && $db->query("SHOW TABLES LIKE 'login_attempts'")->fetchColumn() === 'login_attempts', $body);
+$db->exec('DROP TABLE login_attempts');
+$db->exec('RENAME TABLE login_attempts_backup TO login_attempts');
+$db->exec("DELETE FROM login_attempts WHERE ip = '$ip'");
+
+echo "Ambientes\n";
+[, , $headers] = call('GET', '/menus');
+check('produção não manda X-Robots-Tag', !isset($headers['X-Robots-Tag']), $headers);
+$response = App::handle(['environment' => 'development'] + $config, new Request('GET', '/menus', [], ''), fn () => $db);
+check('desenvolvimento manda X-Robots-Tag: noindex', $response->status === 200
+    && ($response->headers['X-Robots-Tag'] ?? null) === 'noindex, nofollow', $response->headers);
 
 echo "Logout\n";
 [$status] = call('POST', '/admin/logout', token: $token);

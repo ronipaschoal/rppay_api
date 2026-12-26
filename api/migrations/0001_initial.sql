@@ -1,5 +1,6 @@
--- Estrutura do banco da API do RP Pay (MySQL 5.7+ / MariaDB 10.3+).
--- Pode ser executado mais de uma vez: só cria o que ainda não existe.
+-- Estrutura inicial (MySQL 5.7+ / MariaDB 10.3+): as tabelas que já existiam
+-- em produção antes das migrações automáticas. Com IF NOT EXISTS, em
+-- produção ela só é marcada como aplicada; num banco novo cria tudo.
 
 CREATE TABLE IF NOT EXISTS navigation_menus (
     id INT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -61,54 +62,4 @@ CREATE TABLE IF NOT EXISTS admin_tokens (
     UNIQUE KEY admin_tokens_hash (token_hash),
     CONSTRAINT admin_tokens_user FOREIGN KEY (user_id)
         REFERENCES admin_users (id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Falhas de login por IP (qualquer usuário), para limitar tentativas.
-CREATE TABLE IF NOT EXISTS login_attempts (
-    -- REMOTE_ADDR; 45 cabe um IPv6 completo.
-    ip VARCHAR(45) NOT NULL,
-    failed_attempts INT NOT NULL DEFAULT 0,
-    window_started_at DATETIME NOT NULL,
-    PRIMARY KEY (ip),
-    KEY login_attempts_window (window_started_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Contas dos usuários do app (clientes), separadas de admin_users.
-CREATE TABLE IF NOT EXISTS app_users (
-    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-    name VARCHAR(100) NOT NULL,
-    -- Sempre em minúsculas e sem espaços nas pontas (a API normaliza).
-    email VARCHAR(191) NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    failed_attempts INT NOT NULL DEFAULT 0,
-    locked_until DATETIME NULL,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id),
-    UNIQUE KEY app_users_email (email)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS app_user_tokens (
-    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-    user_id INT UNSIGNED NOT NULL,
-    -- SHA-256 do token: o token em si nunca fica no banco.
-    token_hash CHAR(64) NOT NULL,
-    expires_at DATETIME NOT NULL,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id),
-    UNIQUE KEY app_user_tokens_hash (token_hash),
-    KEY app_user_tokens_expires (expires_at),
-    CONSTRAINT app_user_tokens_user FOREIGN KEY (user_id)
-        REFERENCES app_users (id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Tentativas por IP nas rotas /auth: falhas de login e cadastros.
--- Separada de login_attempts para o app e o admin não se bloquearem.
-CREATE TABLE IF NOT EXISTS app_auth_attempts (
-    -- REMOTE_ADDR; 45 cabe um IPv6 completo.
-    ip VARCHAR(45) NOT NULL,
-    action ENUM('login', 'register') NOT NULL,
-    attempts INT NOT NULL DEFAULT 0,
-    window_started_at DATETIME NOT NULL,
-    PRIMARY KEY (ip, action),
-    KEY app_auth_attempts_window (window_started_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
