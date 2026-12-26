@@ -123,20 +123,22 @@ final class Auth
         return Response::noContent();
     }
 
-    /** Garante um token válido; 401 caso contrário. */
-    public function requireUser(Request $request): void
+    /** Garante um token válido e devolve o id do admin; 401 caso contrário. */
+    public function requireUser(Request $request): int
     {
         $token = $request->bearerToken();
         if ($token === null) {
             throw new HttpException(401, 'Não autenticado');
         }
         $stmt = $this->db->prepare(
-            'SELECT 1 FROM admin_tokens WHERE token_hash = ? AND expires_at > UTC_TIMESTAMP()',
+            'SELECT user_id FROM admin_tokens WHERE token_hash = ? AND expires_at > UTC_TIMESTAMP()',
         );
         $stmt->execute([hash('sha256', $token)]);
-        if ($stmt->fetchColumn() === false) {
+        $userId = $stmt->fetchColumn();
+        if ($userId === false) {
             throw new HttpException(401, 'Sessão expirada. Entre novamente.');
         }
+        return (int) $userId;
     }
 
     private function registerFailure(int $userId, int $attempts): void
