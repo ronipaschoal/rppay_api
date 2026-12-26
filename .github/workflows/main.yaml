@@ -118,11 +118,14 @@ jobs:
             exit 0
           fi
           out="$RUNNER_TEMP/migrate.json"
+          # O ModSecurity da HostGator recusa (406) POST sem corpo; um JSON
+          # vazio com Content-Type passa.
           for attempt in 1 2 3 4 5 6; do
             rm -f "$out"
             status=$(curl --fail-with-body -sS --max-time 60 -o "$out" -w '%{http_code}' \
               -X POST "$API_URL/admin/migrate" \
-              -H "Authorization: Bearer $MIGRATION_TOKEN") || true
+              -H "Authorization: Bearer $MIGRATION_TOKEN" \
+              -H 'Content-Type: application/json' -d '{}') || true
             echo "Tentativa $attempt: HTTP $status"
             cat "$out" 2>/dev/null; echo
             [ "$status" = "200" ] && exit 0
