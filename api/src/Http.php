@@ -19,12 +19,16 @@ final class HttpException extends \RuntimeException
 
 final class Request
 {
-    /** @param array<string, string> $headers nomes em minúsculas. */
+    /**
+     * @param array<string, string> $headers nomes em minúsculas.
+     * @param string $ip IP de quem conectou (REMOTE_ADDR).
+     */
     public function __construct(
         public readonly string $method,
         public readonly string $path,
         public readonly array $headers,
         private readonly string $body,
+        public readonly string $ip = '',
     ) {
     }
 
@@ -57,6 +61,9 @@ final class Request
             rtrim($path, '/') ?: '/',
             $headers,
             (string) file_get_contents('php://input'),
+            // Só o REMOTE_ADDR: não há proxy na frente, e X-Forwarded-For é
+            // escolhido pelo cliente (burlaria o limite de login por IP).
+            (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
         );
     }
 

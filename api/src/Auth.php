@@ -13,6 +13,9 @@ final class Auth
     private const TOKEN_TTL_HOURS = 12;
     private const MAX_FAILED_ATTEMPTS = 5;
     private const LOCK_MINUTES = 15;
+    /** Falhas de login por IP, em qualquer usuário, dentro da janela. */
+    private const MAX_FAILED_ATTEMPTS_PER_IP = 10;
+    private const IP_WINDOW_MINUTES = 15;
     private const MIN_PASSWORD_LENGTH = 10;
     /** bcrypt de uma senha aleatória descartada; ver login(). */
     private const DUMMY_HASH = '$2y$12$TOgjqVsTNyycn8WDMz17wenmXB9soSebwueABWEwcAe1TiiKbTzm2';
@@ -61,6 +64,10 @@ final class Auth
         if (!is_string($username) || !is_string($password)) {
             throw new HttpException(422, 'Informe usuário e senha');
         }
+        // Antes de olhar o usuário: vale igual para existentes ou não.
+        if ($this->ipBlocked($request->ip)) {
+            throw new HttpException(429, 'Muitas tentativas. Tente novamente mais tarde.');
+        }
 
         $stmt = $this->db->prepare(
             'SELECT id, password_hash, failed_attempts, locked_until > UTC_TIMESTAMP() AS locked
@@ -79,6 +86,7 @@ final class Auth
             if ($user !== false) {
                 $this->registerFailure((int) $user['id'], (int) $user['failed_attempts'] + 1);
             }
+            $this->registerIpFailure($request->ip);
             throw new HttpException(401, 'Usuário ou senha inválidos');
         }
 
@@ -90,6 +98,10 @@ final class Auth
         }
         // Aproveita o login para limpar tokens vencidos.
         $this->db->exec('DELETE FROM admin_tokens WHERE expires_at <= UTC_TIMESTAMP()');
+        $this->db->exec(
+            'DELETE FROM login_attempts
+             WHERE window_started_at <= UTC_TIMESTAMP() - INTERVAL ' . self::IP_WINDOW_MINUTES . ' MINUTE',
+        );
 
         $token = bin2hex(random_bytes(32));
         $this->db->prepare(
@@ -139,6 +151,35 @@ final class Auth
         }
         $this->db->prepare('UPDATE admin_users SET failed_attempts = ? WHERE id = ?')
             ->execute([$attempts, $userId]);
+    }
+
+    /** Se o [ip] já errou o login demais na janela atual. */
+    private function ipBlocked(string $ip): bool
+    {
+        $stmt = $this->db->prepare(
+            'SELECT failed_attempts FROM login_attempts
+             WHERE ip = ? AND window_started_at > UTC_TIMESTAMP() - INTERVAL ' . self::IP_WINDOW_MINUTES . ' MINUTE',
+        );
+        $stmt->execute([$ip]);
+        return (int) $stmt->fetchColumn() >= self::MAX_FAILED_ATTEMPTS_PER_IP;
+    }
+
+    /**
+     * Conta uma falha do [ip]. Janela fixa: começa na primeira falha e,
+     * vencida, a próxima falha recomeça a contagem. Um login certo não zera
+     * o contador, senão quem tem uma conta poderia testar senhas de outras.
+     */
+    private function registerIpFailure(string $ip): void
+    {
+        $expired = 'window_started_at <= UTC_TIMESTAMP() - INTERVAL ' . self::IP_WINDOW_MINUTES . ' MINUTE';
+        // failed_attempts vem antes: o segundo IF ainda vê a janela antiga.
+        $this->db->prepare(
+            "INSERT INTO login_attempts (ip, failed_attempts, window_started_at)
+             VALUES (?, 1, UTC_TIMESTAMP())
+             ON DUPLICATE KEY UPDATE
+                 failed_attempts = IF($expired, 1, failed_attempts + 1),
+                 window_started_at = IF($expired, UTC_TIMESTAMP(), window_started_at)",
+        )->execute([$ip]);
     }
 
     private function validUsername(mixed $username): string
