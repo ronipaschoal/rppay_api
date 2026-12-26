@@ -22,6 +22,7 @@ final class Request
     /**
      * @param array<string, string> $headers nomes em minúsculas.
      * @param string $ip IP de quem conectou (REMOTE_ADDR).
+     * @param array<string, string> $query parâmetros da query string.
      */
     public function __construct(
         public readonly string $method,
@@ -29,6 +30,7 @@ final class Request
         public readonly array $headers,
         private readonly string $body,
         public readonly string $ip = '',
+        public readonly array $query = [],
     ) {
     }
 
@@ -56,6 +58,8 @@ final class Request
             $headers['origin'] = $_SERVER['HTTP_ORIGIN'];
         }
 
+        parse_str((string) parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_QUERY), $query);
+
         return new self(
             strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET'),
             rtrim($path, '/') ?: '/',
@@ -64,7 +68,15 @@ final class Request
             // Só o REMOTE_ADDR: não há proxy na frente, e X-Forwarded-For é
             // escolhido pelo cliente (burlaria o limite de login por IP).
             (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+            // Só valores simples (?a[]=x vira lista e é ignorado).
+            array_filter($query, 'is_string'),
         );
+    }
+
+    /** Parâmetro da query string, ou null se ausente. */
+    public function query(string $name): ?string
+    {
+        return $this->query[$name] ?? null;
     }
 
     public function header(string $name): ?string

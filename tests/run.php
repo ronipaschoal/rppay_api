@@ -17,6 +17,7 @@ require __DIR__ . '/../api/src/Http.php';
 require __DIR__ . '/../api/src/Auth.php';
 require __DIR__ . '/../api/src/AppAuth.php';
 require __DIR__ . '/../api/src/Migrator.php';
+require __DIR__ . '/../api/src/Preview.php';
 require __DIR__ . '/../api/src/Resource.php';
 require __DIR__ . '/../api/src/Resources.php';
 require __DIR__ . '/../api/src/App.php';
@@ -63,7 +64,10 @@ function call(string $method, string $path, mixed $body = null, ?string $token =
         $headers['origin'] = $origin;
     }
     $raw = $body === null ? '' : (is_string($body) ? $body : json_encode($body));
-    $response = App::handle($config, new Request($method, $path, $headers, $raw, $ip), fn () => $db);
+    // Query string separada do caminho, como faz Request::fromGlobals.
+    parse_str((string) parse_url($path, PHP_URL_QUERY), $query);
+    $path = (string) parse_url($path, PHP_URL_PATH);
+    $response = App::handle($config, new Request($method, $path, $headers, $raw, $ip, $query), fn () => $db);
     return [$response->status, json_decode(json_encode($response->body), true), $response->headers];
 }
 
@@ -175,6 +179,11 @@ check('e entra com a senha certa', $status === 200, $status);
 $_SERVER['REMOTE_ADDR'] = '203.0.113.5';
 $_SERVER['HTTP_X_FORWARDED_FOR'] = '10.0.0.1';
 check('Request usa o REMOTE_ADDR e ignora X-Forwarded-For', Request::fromGlobals()->ip === '203.0.113.5');
+$_SERVER['REQUEST_URI'] = '/menus?preview=abc&lista[]=1';
+$fromGlobals = Request::fromGlobals();
+check('Request separa a query string do caminho', $fromGlobals->path === '/menus'
+    && $fromGlobals->query('preview') === 'abc' && $fromGlobals->query('lista') === null);
+unset($_SERVER['REQUEST_URI']);
 
 echo "CRUD de menus\n";
 [$status, $list] = call('GET', '/admin/menus', token: $token);
@@ -223,7 +232,13 @@ check('reordenar com id repetido dá 422', $status === 422, $body);
 [$status, $list] = call('PUT', '/admin/menus/order', ['ids' => [2, 1, 3, 4, $id]], $token);
 check('reordena', $status === 200 && array_column($list, 'id') === [2, 1, 3, 4, $id], $list);
 [, $public] = call('GET', '/menus');
-check('nova ordem vale na rota pública', $public[0]['label'] === 'Pix', $public);
+check('nova ordem não vale na rota pública antes de publicar', $public[0]['label'] === 'Home', $public);
+check('reordenar deixa só os itens que mudaram de posição como alterados',
+    array_column($list, 'status') === ['modified', 'modified', 'published', 'published', 'new'], $list);
+call('POST', '/admin/menus/2/publish', [], $token);
+call('POST', '/admin/menus/1/publish', [], $token);
+[, $public] = call('GET', '/menus');
+check('nova ordem vale na rota pública depois de publicar', $public[0]['label'] === 'Pix', $public);
 
 [$status] = call('DELETE', "/admin/menus/$id", token: $token);
 check('exclui', $status === 204);
@@ -241,7 +256,7 @@ check('cor fora do formato dá 422', $status === 422 && isset($body['fields']['c
 ], $token);
 check('cria item com link externo', $status === 201 && $item['color'] === '#1E88E5', $item);
 [$status, $section] = call('POST', '/admin/drawer-items', ['kind' => 'section', 'label' => 'Conta', 'icon' => 'ignorado', 'action' => 'logout'], $token);
-check('seção guarda só o label', $status === 201 && $section === [
+check('seção guarda só o label', $status === 201 && array_diff_key($section, array_flip(['status', 'published', 'draft'])) === [
     'id' => $section['id'], 'kind' => 'section', 'label' => 'Conta', 'position' => 8, 'active' => true,
 ], $section);
 [$status, $divider] = call('POST', '/admin/drawer-items', ['kind' => 'divider', 'label' => 'ignorado'], $token);
@@ -255,6 +270,168 @@ check('item webview de domínio fora da lista dá 422', $status === 422 && isset
 check('editar para webview com http dá 422', $status === 422 && isset($body['fields']['actionValue']), $body);
 [$status, $body] = call('PUT', "/admin/drawer-items/{$item['id']}", $drawerWebview('https://webview.ronipaschoal.com.br/ajuda?u={user.name}'), $token);
 check('edita para webview de domínio permitido', $status === 200 && $body['action'] === 'webview', $body);
+
+echo "Rascunhos: migração\n";
+// Banco com itens já publicados (produção antes da 0004).
+$db->exec('DROP TABLE item_drafts, preview_tokens');
+$db->exec("DELETE FROM schema_migrations WHERE version = '0004_drafts.sql'");
+check('a 0004 aplica num banco com itens existentes',
+    (new Migrator($db, $migrationsDir))->migrate() === ['0004_drafts.sql']);
+[, $list] = call('GET', '/admin/menus', token: $token);
+check('itens existentes continuam publicados, sem rascunho',
+    array_unique(array_column($list, 'status')) === ['published']
+    && array_unique(array_map(fn ($i) => $i['draft'], $list)) === [null]
+    && $list[0]['published'] === ['type' => 'page', 'label' => 'Pix', 'icon' => 'pix', 'route' => 'pix', 'position' => 0, 'active' => true], $list);
+[, $publicMenus] = call('GET', '/menus');
+check('e a rota pública não muda', array_column($publicMenus, 'label') === ['Pix', 'Home', 'Card', 'Menu'], $publicMenus);
+// Sem item_drafts, os itens novos do drawer criados no CRUD acima ficaram
+// publicados nesta simulação: apagados para seguir com os 7 do seed.
+$db->exec('DELETE FROM drawer_items WHERE id > 7');
+[, $publicDrawer] = call('GET', '/drawer-items');
+check('drawer com os 7 itens publicados', count($publicDrawer) === 7, $publicDrawer);
+
+echo "Rascunhos: edição\n";
+$menuBody = fn (string $label, array $extra = []) => ['type' => 'page', 'label' => $label, 'icon' => 'home', 'route' => 'home'] + $extra;
+[$status, $item] = call('PUT', '/admin/menus/1', $menuBody('Início'), $token);
+check('editar um publicado deixa o item alterado', $status === 200 && $item['status'] === 'modified'
+    && $item['label'] === 'Início' && $item['published']['label'] === 'Home'
+    && $item['draft']['label'] === 'Início' && $item['draft']['position'] === 1, $item);
+check('e grava só o rascunho', $db->query('SELECT label FROM navigation_menus WHERE id = 1')->fetchColumn() === 'Home');
+[, $public] = call('GET', '/menus');
+check('rota pública continua com o publicado', $public === $publicMenus, $public);
+[$status, $item] = call('PUT', '/admin/menus/1', $menuBody('Home'), $token);
+check('voltar aos valores publicados descarta o rascunho', $status === 200
+    && $item['status'] === 'published' && $item['draft'] === null, $item);
+check('sem linha em item_drafts', $db->query('SELECT COUNT(*) FROM item_drafts')->fetchColumn() == 0);
+[$status, $item] = call('PUT', '/admin/menus/1', $menuBody('Home', ['active' => false]), $token);
+check('desativar também é rascunho', $item['status'] === 'modified' && $item['draft']['active'] === false
+    && $item['published']['active'] === true && count(call('GET', '/menus')[1]) === 4, $item);
+[$status, $body] = call('PUT', '/admin/menus/1', ['type' => 'webview', 'label' => 'X', 'icon' => 'web', 'url' => 'https://example.com'], $token);
+check('rascunho passa pela mesma validação (allowlist)', $status === 422 && isset($body['fields']['url']), $body);
+
+echo "Rascunhos: criação e exclusão\n";
+[$status, $new] = call('POST', '/admin/menus', ['type' => 'drawer', 'label' => 'Mais', 'icon' => 'menu'], $token);
+check('criar gera um item novo, sem publicado', $status === 201 && $new['status'] === 'new'
+    && $new['published'] === null && $new['draft']['label'] === 'Mais' && $new['position'] === 4, $new);
+check('item novo não aparece na rota pública', count(call('GET', '/menus')[1]) === 4);
+[$status, $item] = call('PUT', "/admin/menus/{$new['id']}", ['type' => 'drawer', 'label' => 'Mais opções', 'icon' => 'menu'], $token);
+check('editar um novo continua novo', $item['status'] === 'new' && $item['draft']['label'] === 'Mais opções', $item);
+
+[$status] = call('DELETE', '/admin/menus/3', token: $token);
+check('excluir um publicado dá 204', $status === 204);
+[, $list] = call('GET', '/admin/menus', token: $token);
+$card = array_values(array_filter($list, fn ($i) => $i['id'] === 3))[0] ?? null;
+check('e deixa a exclusão pendente, com o publicado no topo', $card !== null && $card['status'] === 'deleted'
+    && $card['draft'] === null && $card['label'] === 'Card' && $card['published']['label'] === 'Card', $card);
+check('o app ainda vê o item', in_array('Card', array_column(call('GET', '/menus')[1], 'label'), true));
+[$status] = call('DELETE', '/admin/menus/3', token: $token);
+check('excluir de novo é inofensivo', $status === 204);
+[$status] = call('PUT', '/admin/menus/3', ['type' => 'drawer', 'label' => 'X', 'icon' => 'menu'], $token);
+check('editar um item com exclusão pendente dá 409', $status === 409, $status);
+
+echo "Rascunhos: pré-visualização\n";
+[$status] = call('POST', '/admin/preview-token', []);
+check('token de pré-visualização exige login', $status === 401, $status);
+[$status] = call('POST', '/admin/preview-token', [], 'inventado');
+check('e não aceita token inválido', $status === 401, $status);
+[$status, $body] = call('POST', '/admin/preview-token', [], $token);
+check('admin gera token de pré-visualização', $status === 201 && strlen($body['token'] ?? '') === 64, $body);
+check('válido por 1 hora', abs(strtotime($body['expiresAt'] ?? '') - (time() + 3600)) < 60, $body);
+$preview = $body['token'];
+check('token de pré-visualização não fica em texto puro',
+    $db->query("SELECT COUNT(*) FROM preview_tokens WHERE token_hash = '$preview'")->fetchColumn() == 0
+    && $db->query("SELECT COUNT(*) FROM preview_tokens WHERE token_hash = '" . hash('sha256', $preview) . "'")->fetchColumn() == 1);
+[$status, $draftMenus, $headers] = call('GET', "/menus?preview=$preview");
+check('GET /menus?preview mostra o rascunho: inativo e excluído fora, novo dentro', $status === 200
+    && array_column($draftMenus, 'label') === ['Pix', 'Menu', 'Mais opções'], $draftMenus);
+check('pré-visualização mantém CORS público', ($headers['Access-Control-Allow-Origin'] ?? null) === '*');
+[$status, $draftDrawer] = call('GET', "/drawer-items?preview=$preview");
+check('GET /drawer-items?preview também', $status === 200 && $draftDrawer === $publicDrawer, $draftDrawer);
+[$status, $body] = call('GET', '/menus?preview=inventado');
+check('token inválido dá 401 (não cai no publicado)', $status === 401, $body);
+[$status] = call('GET', '/drawer-items?preview=');
+check('token vazio dá 401', $status === 401, $status);
+[$status] = call('GET', "/menus?preview=$token");
+check('token de login do admin não vale como pré-visualização', $status === 401, $status);
+[, $body] = call('POST', '/admin/preview-token', [], $token);
+$expired = $body['token'];
+$db->exec("UPDATE preview_tokens SET expires_at = UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE token_hash = '" . hash('sha256', $expired) . "'");
+[$status] = call('GET', "/menus?preview=$expired");
+check('token vencido dá 401', $status === 401, $status);
+check('rota pública sem preview segue igual', call('GET', '/menus')[1] === $publicMenus);
+
+echo "Rascunhos: publicar e descartar\n";
+foreach (['publish', 'discard'] as $action) {
+    [$status] = call('POST', "/admin/menus/1/$action", []);
+    check("$action exige login", $status === 401, $status);
+    [$status] = call('POST', "/admin/menus/999/$action", [], $token);
+    check("$action de inexistente dá 404", $status === 404, $status);
+}
+[$status, $item] = call('POST', '/admin/menus/1/publish', [], $token);
+check('publicar um alterado aplica o rascunho', $status === 200 && $item['status'] === 'published'
+    && $item['draft'] === null && $item['published']['active'] === false, $item);
+check('e o app deixa de ver o item inativo', !in_array('Home', array_column(call('GET', '/menus')[1], 'label'), true));
+[$status] = call('POST', '/admin/menus/1/publish', [], $token);
+check('publicar sem rascunho dá 409', $status === 409, $status);
+[$status] = call('POST', '/admin/menus/1/discard', [], $token);
+check('descartar sem rascunho dá 409', $status === 409, $status);
+
+[$status, $item] = call('POST', "/admin/menus/{$new['id']}/publish", [], $token);
+check('publicar um novo o mostra no app', $status === 200 && $item['status'] === 'published'
+    && $item['published']['label'] === 'Mais opções'
+    && in_array('Mais opções', array_column(call('GET', '/menus')[1], 'label'), true), $item);
+
+[$status] = call('POST', '/admin/menus/3/publish', [], $token);
+check('publicar uma exclusão dá 204 e apaga a linha', $status === 204
+    && $db->query('SELECT COUNT(*) FROM navigation_menus WHERE id = 3')->fetchColumn() == 0
+    && $db->query('SELECT COUNT(*) FROM item_drafts')->fetchColumn() == 0);
+check('o app deixa de ver o item excluído', !in_array('Card', array_column(call('GET', '/menus')[1], 'label'), true));
+
+call('PUT', '/admin/menus/2', ['type' => 'page', 'label' => 'Pix novo', 'icon' => 'pix', 'route' => 'pix'], $token);
+[$status, $item] = call('POST', '/admin/menus/2/discard', [], $token);
+check('descartar um alterado volta ao publicado', $status === 200 && $item['status'] === 'published'
+    && $item['label'] === 'Pix' && $item['draft'] === null, $item);
+[, $temp] = call('POST', '/admin/menus', ['type' => 'drawer', 'label' => 'Temp', 'icon' => 'menu'], $token);
+[$status] = call('POST', "/admin/menus/{$temp['id']}/discard", [], $token);
+check('descartar um novo o apaga', $status === 204
+    && $db->query("SELECT COUNT(*) FROM navigation_menus WHERE id = {$temp['id']}")->fetchColumn() == 0);
+call('DELETE', '/admin/menus/4', token: $token);
+[$status, $item] = call('POST', '/admin/menus/4/discard', [], $token);
+check('descartar uma exclusão (Desfazer) volta ao publicado', $status === 200 && $item['status'] === 'published', $item);
+[$status] = call('DELETE', "/admin/menus/{$temp['id']}", token: $token);
+check('excluir um novo que já foi descartado dá 404', $status === 404, $status);
+
+[, $new] = call('POST', '/admin/drawer-items', ['kind' => 'section', 'label' => 'Ajuda'], $token);
+[$status, $item] = call('POST', "/admin/drawer-items/{$new['id']}/publish", [], $token);
+$publicDrawer = call('GET', '/drawer-items')[1];
+check('publicar no drawer também', $status === 200 && $item['status'] === 'published'
+    && end($publicDrawer) === ['kind' => 'section', 'label' => 'Ajuda'], $item);
+
+echo "Rascunhos: ordem\n";
+[, $list] = call('GET', '/admin/menus', token: $token);
+$ids = array_column($list, 'id'); // [2, 1, 4, novo]
+[$status, $same] = call('PUT', '/admin/menus/order', ['ids' => $ids], $token);
+check('reordenar na mesma ordem não cria rascunhos', $status === 200
+    && array_unique(array_column($same, 'status')) === ['published'], $same);
+$last = end($ids);
+[$status, $list] = call('PUT', '/admin/menus/order', ['ids' => [$last, ...array_slice($ids, 0, -1)]], $token);
+check('mover o último para o início altera as posições do rascunho', array_column($list, 'id') === [$last, 2, 1, 4]
+    && array_column($list, 'position') === [0, 1, 2, 3]
+    // O 4 já estava na posição 3 (publicada): não muda.
+    && array_column($list, 'status') === ['modified', 'modified', 'modified', 'published'], $list);
+check('com a posição publicada e a do rascunho no diff', $list[0]['published']['position'] === 4 && $list[0]['draft']['position'] === 0, $list[0]);
+call('POST', "/admin/menus/$last/publish", [], $token);
+[, $public] = call('GET', '/menus');
+check('publicar só um item aplica só a posição dele (empate de posição: vence o menor id)',
+    array_column($public, 'label') === ['Pix', 'Mais opções', 'Menu'], $public);
+[, $list] = call('GET', '/admin/menus', token: $token);
+check('os outros continuam com a posição no rascunho', array_column($list, 'status') === ['published', 'modified', 'modified', 'published'], $list);
+foreach ([2, 1] as $menuId) {
+    call('POST', "/admin/menus/$menuId/publish", [], $token);
+}
+[, $public] = call('GET', '/menus');
+check('publicados todos, vale a ordem nova', array_column($public, 'label') === ['Mais opções', 'Pix', 'Menu'], $public);
+check('reordenar exige login', call('PUT', '/admin/menus/order', ['ids' => $ids])[0] === 401);
 
 echo "Contas do app: cadastro\n";
 $ip = '203.0.113.10';

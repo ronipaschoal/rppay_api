@@ -17,6 +17,11 @@ final class NavigationMenus extends Resource
         return 'navigation_menus';
     }
 
+    protected function columns(): array
+    {
+        return ['type', 'label', 'icon', 'route', 'url'];
+    }
+
     protected function validate(array $data): array
     {
         $v = new Validator($data);
@@ -58,6 +63,11 @@ final class DrawerItems extends Resource
     protected function table(): string
     {
         return 'drawer_items';
+    }
+
+    protected function columns(): array
+    {
+        return ['kind', 'label', 'icon', 'color', 'action', 'action_value'];
     }
 
     protected function validate(array $data): array

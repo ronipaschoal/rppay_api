@@ -8,6 +8,7 @@ require __DIR__ . '/src/Http.php';
 require __DIR__ . '/src/Auth.php';
 require __DIR__ . '/src/Migrator.php';
 require __DIR__ . '/src/AppAuth.php';
+require __DIR__ . '/src/Preview.php';
 require __DIR__ . '/src/Resource.php';
 require __DIR__ . '/src/Resources.php';
 require __DIR__ . '/src/App.php';
