@@ -4,6 +4,16 @@ Options -Indexes
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
+
+    # HTTP -> HTTPS no mesmo host e caminho, antes de qualquer outra regra.
+    # /.well-known/ fica de fora para a validação do certificado (AutoSSL);
+    # REDIRECT_STATUS vazio = só na requisição original, não depois do
+    # rewrite interno para o index.php.
+    RewriteCond %{HTTPS} !=on
+    RewriteCond %{ENV:REDIRECT_STATUS} ^$
+    RewriteCond %{REQUEST_URI} !^/\.well-known/
+    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
     # PHP-FPM/CGI descartam o header Authorization sem isto.
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
     RewriteCond %{REQUEST_URI} !/index\.php$
@@ -12,6 +22,12 @@ Options -Indexes
 
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"
+    # A API só devolve JSON: nada de frames, scripts nem referrer.
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+    Header always set Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+    # HSTS só vale (e só é enviado) em respostas HTTPS.
+    Header always set Strict-Transport-Security "max-age=31536000" "expr=%{HTTPS} == 'on'"
 </IfModule>
 
 # Arquivos que nunca devem ser baixados, mesmo sem mod_rewrite.
