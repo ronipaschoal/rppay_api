@@ -1,5 +1,6 @@
--- Estrutura do banco da API do RP Pay (MySQL 5.7+ / MariaDB 10.3+).
--- Pode ser executado mais de uma vez: só cria o que ainda não existe.
+-- Estrutura inicial (MySQL 5.7+ / MariaDB 10.3+): as tabelas que já existiam
+-- em produção antes das migrações automáticas. Com IF NOT EXISTS, em
+-- produção ela só é marcada como aplicada; num banco novo cria tudo.
 
 CREATE TABLE IF NOT EXISTS navigation_menus (
     id INT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -61,14 +62,4 @@ CREATE TABLE IF NOT EXISTS admin_tokens (
     UNIQUE KEY admin_tokens_hash (token_hash),
     CONSTRAINT admin_tokens_user FOREIGN KEY (user_id)
         REFERENCES admin_users (id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Falhas de login por IP (qualquer usuário), para limitar tentativas.
-CREATE TABLE IF NOT EXISTS login_attempts (
-    -- REMOTE_ADDR; 45 cabe um IPv6 completo.
-    ip VARCHAR(45) NOT NULL,
-    failed_attempts INT NOT NULL DEFAULT 0,
-    window_started_at DATETIME NOT NULL,
-    PRIMARY KEY (ip),
-    KEY login_attempts_window (window_started_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

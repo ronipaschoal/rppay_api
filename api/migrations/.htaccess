@@ -1,0 +1,3 @@
+# Os .sql das migrações só são lidos pela API (POST /admin/migrate), nunca
+# servidos.
+Require all denied
