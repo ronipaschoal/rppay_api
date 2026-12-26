@@ -20,6 +20,8 @@ Currently, the project includes:
 * Public routes `GET /menus` and `GET /drawer-items`
 * Admin login with a token (valid for 12 hours)
 * Login lockout after 5 wrong passwords in a row (for 15 minutes)
+* Per-IP login limit: 10 failures in 15 minutes (for any user) → 429
+* Webview urls only accepted if they are `https` and from a domain the app opens
 * Full CRUD and reordering for menus and drawer items
 * Per-field validation, with all errors returned together
 * Open CORS on the public routes, restricted to the configured origins on the `/admin` routes
@@ -59,7 +61,18 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * The login token is random (32 bytes, in hex) and the database stores only its **SHA-256**.
 * Login verifies a hash even when the user doesn't exist, so the response time doesn't reveal which users exist.
 * Urls are only accepted if they are absolute `http(s)` urls, which rejects `javascript:` and the like.
-* `.htaccess` sends every request to `index.php`, so `src/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php` and the deploy state file, even without `mod_rewrite`.
+* Webview urls (the `url` of a `webview` menu and the `actionValue` of a `webview` drawer item) must also be `https` and have a host in the webview allowlist (see [Webview allowlist](#webview-allowlist)). External links (`external_link`) are opened outside the app and are not limited to that list.
+* Besides the per-user lockout, each IP may fail the login 10 times in 15 minutes (for any username, existing or not); after that the login responds 429 until the window ends. The IP is `REMOTE_ADDR` only (`X-Forwarded-For` is ignored, since anyone can send it).
+* `api/.htaccess` sends every request to `index.php`, so `src/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php` and the deploy state file (`.ftp-deploy-sync-state.json`), even without `mod_rewrite`.
+* `api/.htaccess` also redirects HTTP to HTTPS (301, same host and path), except `/.well-known/`, so the hosting's certificate validation (AutoSSL) keeps working. And it sends these headers on every response:
+
+  | Header | Value |
+  | ------ | ----- |
+  | `Strict-Transport-Security` | `max-age=31536000` (only on HTTPS responses) |
+  | `X-Frame-Options` | `DENY` |
+  | `Referrer-Policy` | `no-referrer` |
+  | `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` (the API only returns JSON) |
+  | `X-Content-Type-Options` | `nosniff` |
 * Dates are always stored and compared in UTC.
 
 ## 📂 Project structure
@@ -67,7 +80,7 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 ```text
 rppay_api/
 ├── api/                          # 🌐 Folder deployed to the server (subdomain root)
-│   ├── .htaccess                 # Rewrites everything to index.php and forwards Authorization
+│   ├── .htaccess                 # HTTPS redirect, security headers, rewrites everything to index.php
 │   ├── index.php                 # Front controller: loads src/ and config.php
 │   ├── config.example.php        # Template for config.php (the real config.php is not versioned)
 │   └── src/
@@ -79,7 +92,8 @@ rppay_api/
 │
 ├── database/
 │   ├── schema.sql                # Tables (can be run more than once)
-│   └── seed.sql                  # Initial menus and items (the ones the app had hardcoded)
+│   ├── seed.sql                  # Initial menus and items (the ones the app had hardcoded)
+│   └── migration-2026-12-login-attempts.sql  # Creates login_attempts on existing databases
 │
 ├── tests/
 │   └── run.php                   # 🧪 Integration tests
@@ -95,6 +109,9 @@ rppay_api/
 | `drawer_items` | Drawer items (`kind`, `label`, `icon`, `color`, `action`, `action_value`, `position`, `active`) |
 | `admin_users` | Admins (username, password hash, failed attempts, lockout) |
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
+| `login_attempts` | Failed logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit |
+
+`schema.sql` already creates `login_attempts`. On a database created before it existed, run `database/migration-2026-12-login-attempts.sql` (phpMyAdmin > SQL) **before** deploying the version that uses it: without the table, `POST /admin/login` fails with 500. It can be run more than once.
 
 ## 🌐 Routes
 
@@ -111,7 +128,7 @@ rppay_api/
 
 The `/admin/drawer-items...` routes are the same as the `/admin/menus...` ones.
 
-`/admin` routes require `Authorization: Bearer <token>`. The token is valid for 12 hours. Five wrong passwords in a row lock that user's login for 15 minutes. Errors come as `{"error": "...", "fields": {"field": "..."}}` (`fields` only on validation, status 422).
+`/admin` routes require `Authorization: Bearer <token>`. The token is valid for 12 hours. Five wrong passwords in a row lock that user's login for 15 minutes, and 10 failures from the same IP in 15 minutes block the login from that IP (429). Errors come as `{"error": "...", "fields": {"field": "..."}}` (`fields` only on validation, status 422).
 
 ### Menu (`/menus`)
 
@@ -122,6 +139,14 @@ The `/admin/drawer-items...` routes are the same as the `/admin/menus...` ones.
 ```
 
 Only the field for the chosen type is stored: `route` for `page`, `url` for `webview`. The other one is discarded.
+
+### Webview allowlist
+
+The app only opens webviews from a fixed list of hosts (`WebViewConstants.allowedHosts` in [`rppay`](https://github.com/ronipaschoal/rppay), `lib/core/constants/web_view_constants.dart`). So that an item is never saved and then silently not opened, the API checks the same list on create/edit: a `webview` menu `url` or a `webview` drawer item `actionValue` must be `https` and its host must be in the list, otherwise the response is 422 with the allowed domains in the field's message. Today the list is:
+
+* `webview.ronipaschoal.com.br`
+
+The list lives in `WebViewHosts::ALLOWED` (`api/src/Resource.php`) and follows the app's rules: exact host, or `*.example.com` for any subdomain (not the bare domain). **Change both lists together.** Items saved before this check are not changed.
 
 ### Drawer item (`/drawer-items`)
 
@@ -204,7 +229,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 47 checks, in groups: public routes, authentication (setup, login, lockout, CORS), menus CRUD, drawer CRUD and logout.
+There are 64 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD and logout.
 
 ## 🔄 CI/CD
 
@@ -225,7 +250,7 @@ The `.github/workflows/main.yaml` workflow runs on push and pull request to `mai
 ### First deployment
 
 1. On the hosting, create the `api.rppay.ronipaschoal.com.br` subdomain, the MySQL database and an FTP account pointing to the subdomain folder.
-2. In phpMyAdmin, run `database/schema.sql` and then `database/seed.sql`.
+2. In phpMyAdmin, run `database/schema.sql` and then `database/seed.sql`. (A database created before `login_attempts` existed only needs `database/migration-2026-12-login-attempts.sql`.)
 3. Add the secrets above and push (or run the workflow manually).
 4. Create the admin. The username accepts 3 to 60 letters, numbers, dots, hyphens or underscores; the password needs 10 or more characters:
 

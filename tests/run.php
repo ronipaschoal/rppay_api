@@ -174,6 +174,16 @@ check('lista do admin tem id, position e active', $status === 200 && $list[0]['i
 check('webview sem url dá 422 no campo url', $status === 422 && isset($body['fields']['url']), $body);
 [$status, $body] = call('POST', '/admin/menus', ['type' => 'webview', 'label' => 'Ajuda', 'icon' => 'web', 'url' => 'javascript:alert(1)'], $token);
 check('url javascript: é recusada', $status === 422, $body);
+$menuWebview = fn (string $url) => ['type' => 'webview', 'label' => 'Ajuda', 'icon' => 'web', 'url' => $url];
+[$status, $body] = call('POST', '/admin/menus', $menuWebview('http://webview.ronipaschoal.com.br/ajuda'), $token);
+check('webview com http (sem s) dá 422', $status === 422 && str_contains($body['fields']['url'] ?? '', 'webview.ronipaschoal.com.br'), $body);
+[$status, $body] = call('POST', '/admin/menus', $menuWebview('https://example.com/ajuda'), $token);
+check('webview de domínio fora da lista dá 422', $status === 422 && isset($body['fields']['url']), $body);
+[$status, $body] = call('POST', '/admin/menus', $menuWebview('https://webview.ronipaschoal.com.br.evil.com/x'), $token);
+check('webview com host que só começa igual dá 422', $status === 422, $body);
+[$status, $body] = call('POST', '/admin/menus', $menuWebview('https://{user.firstName}.ronipaschoal.com.br/x'), $token);
+check('webview com marcador no host dá 422', $status === 422, $body);
+check('WebViewHosts aceita host exato sem diferenciar maiúsculas', WebViewHosts::allows('WebView.RoniPaschoal.com.br'));
 [$status, $body] = call('POST', '/admin/menus', ['type' => 'nada', 'label' => '', 'icon' => 'Ícone'], $token);
 check('vários erros voltam juntos', $status === 422 && count($body['fields']) === 3, $body);
 [$status] = call('POST', '/admin/menus', '[1, 2]', $token);
@@ -227,6 +237,13 @@ check('seção guarda só o label', $status === 201 && $section === [
 check('divisor não guarda label', $status === 201 && !isset($divider['label']), $divider);
 [$status] = call('PUT', "/admin/drawer-items/{$item['id']}", ['kind' => 'item', 'label' => 'Site', 'icon' => 'public', 'action' => 'snackbar', 'actionValue' => 'Em breve'], $token);
 check('edita a ação para snackbar', $status === 200);
+$drawerWebview = fn (string $url) => ['kind' => 'item', 'label' => 'Ajuda', 'icon' => 'web', 'action' => 'webview', 'actionValue' => $url];
+[$status, $body] = call('POST', '/admin/drawer-items', $drawerWebview('https://ronipaschoal.com.br/ajuda'), $token);
+check('item webview de domínio fora da lista dá 422', $status === 422 && isset($body['fields']['actionValue']), $body);
+[$status, $body] = call('PUT', "/admin/drawer-items/{$item['id']}", $drawerWebview('http://webview.ronipaschoal.com.br/ajuda'), $token);
+check('editar para webview com http dá 422', $status === 422 && isset($body['fields']['actionValue']), $body);
+[$status, $body] = call('PUT', "/admin/drawer-items/{$item['id']}", $drawerWebview('https://webview.ronipaschoal.com.br/ajuda?u={user.name}'), $token);
+check('edita para webview de domínio permitido', $status === 200 && $body['action'] === 'webview', $body);
 
 echo "Logout\n";
 [$status] = call('POST', '/admin/logout', token: $token);
