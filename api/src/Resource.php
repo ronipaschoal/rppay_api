@@ -216,6 +216,28 @@ final class Validator
         return $value;
     }
 
+    /**
+     * Url aberta na webview do app: como [url], mas só https e só de um host
+     * de [WebViewHosts::ALLOWED]. Sem isso o item seria salvo e o app se
+     * recusaria a abrir a página.
+     */
+    public function webviewUrl(string $field): ?string
+    {
+        $value = $this->url($field);
+        if ($value === null) {
+            return null;
+        }
+        $check = (string) preg_replace('/\{[\w.]+\}/', 'x', $value);
+        $scheme = strtolower((string) parse_url($check, PHP_URL_SCHEME));
+        $host = (string) parse_url($value, PHP_URL_HOST);
+        if ($scheme !== 'https' || str_contains($host, '{') || !WebViewHosts::allows($host)) {
+            $this->errors[$field] = 'A webview do app só abre urls https destes domínios: '
+                . implode(', ', WebViewHosts::ALLOWED);
+            return null;
+        }
+        return $value;
+    }
+
     /** Cor opcional em #RRGGBB, devolvida em maiúsculas. */
     public function color(string $field): ?string
     {
@@ -235,5 +257,31 @@ final class Validator
         if ($this->errors !== []) {
             throw new HttpException(422, 'Dados inválidos', $this->errors);
         }
+    }
+}
+
+/** Hosts que a webview do app abre. */
+final class WebViewHosts
+{
+    /**
+     * Manter igual a `WebViewConstants.allowedHosts` do app
+     * (rppay: lib/core/constants/web_view_constants.dart), com a mesma regra:
+     * host exato, ou `*.` para qualquer subdomínio (sem o domínio puro).
+     */
+    public const ALLOWED = ['webview.ronipaschoal.com.br'];
+
+    public static function allows(string $host): bool
+    {
+        $host = strtolower($host);
+        foreach (self::ALLOWED as $pattern) {
+            $pattern = strtolower($pattern);
+            $ok = str_starts_with($pattern, '*.')
+                ? str_ends_with($host, substr($pattern, 1))
+                : $host === $pattern;
+            if ($ok) {
+                return true;
+            }
+        }
+        return false;
     }
 }

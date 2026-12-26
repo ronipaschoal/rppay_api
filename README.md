@@ -23,6 +23,7 @@ Currently, the project includes:
 * Admin login with a token (valid for 12 hours)
 * Login lockout after 5 wrong passwords in a row (for 15 minutes), for admins and app users
 * Per-IP limits: 10 failed logins per 15 minutes, and 10 registrations per hour
+* Webview urls only accepted if they are `https` and from a domain the app opens
 * Full CRUD and reordering for menus and drawer items
 * Per-field validation, with all errors returned together
 * Open CORS on the public routes, restricted to the configured origins on the `/admin` and `/auth` routes
@@ -66,8 +67,18 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * Login verifies a hash even when the user doesn't exist, so the response time doesn't reveal which users exist. App passwords use a fixed bcrypt cost (12), the same as the dummy hash used for that check.
 * Failed logins and registrations are limited per IP (`REMOTE_ADDR`) in fixed windows. Registrations with an email that already exists also count, so the 409 can't be used to check emails in bulk. The app and admin limits are kept apart, so one doesn't block the other.
 * Urls are only accepted if they are absolute `http(s)` urls, which rejects `javascript:` and the like.
-* `.htaccess` sends every request to `index.php`, so `src/`, `migrations/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php`, any `.sql` file and the deploy state file, even without `mod_rewrite`; `migrations/` also has its own `.htaccess` with `Require all denied`.
-* Wrong passwords are counted per IP in the `login_attempts` table (10 failures in 15 minutes give 429, even with the right password). Wrong `/admin/migrate` tokens count in the same table.
+* Webview urls (the `url` of a `webview` menu and the `actionValue` of a `webview` drawer item) must also be `https` and have a host in the webview allowlist (see [Webview allowlist](#webview-allowlist)). External links (`external_link`) are opened outside the app and are not limited to that list.
+* Besides the per-user lockout, each IP may fail the login 10 times in 15 minutes (for any username, existing or not); after that the login responds 429 until the window ends. The IP is `REMOTE_ADDR` only (`X-Forwarded-For` is ignored, since anyone can send it). Wrong `/admin/migrate` tokens count in the same limit (table `login_attempts`).
+* `api/.htaccess` sends every request to `index.php`, so `src/`, `migrations/` and `config.php` are never served directly. It also blocks downloading `config.php`, `config.example.php`, any `.sql` file and the deploy state file (`.ftp-deploy-sync-state.json`), even without `mod_rewrite`; `migrations/` also has its own `.htaccess` with `Require all denied`.
+* `api/.htaccess` also redirects HTTP to HTTPS (301, same host and path), except `/.well-known/`, so the hosting's certificate validation (AutoSSL) keeps working. And it sends these headers on every response:
+
+  | Header | Value |
+  | ------ | ----- |
+  | `Strict-Transport-Security` | `max-age=31536000` (only on HTTPS responses) |
+  | `X-Frame-Options` | `DENY` |
+  | `Referrer-Policy` | `no-referrer` |
+  | `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'` (the API only returns JSON) |
+  | `X-Content-Type-Options` | `nosniff` |
 * Dates are always stored and compared in UTC.
 
 ## 📂 Project structure
@@ -75,7 +86,7 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 ```text
 rppay_api/
 ├── api/                          # 🌐 Folder deployed to the server (subdomain root)
-│   ├── .htaccess                 # Rewrites everything to index.php and forwards Authorization
+│   ├── .htaccess                 # HTTPS redirect, security headers, rewrites everything to index.php
 │   ├── index.php                 # Front controller: loads src/ and config.php
 │   ├── config.example.php        # Template for config.php (the real config.php is not versioned)
 │   ├── migrations/               # 🗃️ NNNN_description.sql, applied by POST /admin/migrate
@@ -109,7 +120,7 @@ rppay_api/
 | `app_users` | App end users (name, email in lowercase and unique, password hash, failed attempts, lockout) |
 | `app_user_tokens` | App login tokens (SHA-256 only), with expiry |
 | `app_auth_attempts` | Per-IP counters for the `/auth` routes (`login` failures and `register` attempts), in fixed windows |
-| `login_attempts` | Failed admin logins (and wrong migration tokens) per IP, in a 15-minute window |
+| `login_attempts` | Failed admin logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
 | `schema_migrations` | Migrations already applied (`version` = file name, `applied_at`), created by the runner |
 
 The tables are created by the files in `api/migrations/` (see [Migrations](#-migrations)).
@@ -134,7 +145,7 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 
 The `/admin/drawer-items...` routes are the same as the `/admin/menus...` ones.
 
-`/admin` routes require `Authorization: Bearer <token>`. The token is valid for 12 hours. Five wrong passwords in a row lock that user's login for 15 minutes. Errors come as `{"error": "...", "fields": {"field": "..."}}` (`fields` only on validation, status 422).
+`/admin` routes require `Authorization: Bearer <token>`. The token is valid for 12 hours. Five wrong passwords in a row lock that user's login for 15 minutes, and 10 failures from the same IP in 15 minutes block the login from that IP (429). Errors come as `{"error": "...", "fields": {"field": "..."}}` (`fields` only on validation, status 422).
 
 ### App accounts (`/auth`)
 
@@ -161,6 +172,14 @@ Registration and login return the same body. `expiresAt` is in UTC; the token is
 ```
 
 Only the field for the chosen type is stored: `route` for `page`, `url` for `webview`. The other one is discarded.
+
+### Webview allowlist
+
+The app only opens webviews from a fixed list of hosts (`WebViewConstants.allowedHosts` in [`rppay`](https://github.com/ronipaschoal/rppay), `lib/core/constants/web_view_constants.dart`). So that an item is never saved and then silently not opened, the API checks the same list on create/edit: a `webview` menu `url` or a `webview` drawer item `actionValue` must be `https` and its host must be in the list, otherwise the response is 422 with the allowed domains in the field's message. Today the list is:
+
+* `webview.ronipaschoal.com.br`
+
+The list lives in `WebViewHosts::ALLOWED` (`api/src/Resource.php`) and follows the app's rules: exact host, or `*.example.com` for any subdomain (not the bare domain). **Change both lists together.** Items saved before this check are not changed.
 
 ### Drawer item (`/drawer-items`)
 
@@ -246,7 +265,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 138 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD, drawer CRUD, app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
+There are 146 checks, in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
