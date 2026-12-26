@@ -69,6 +69,8 @@ jobs:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           ADMIN_ORIGINS: ${{ secrets.ADMIN_ORIGINS }}
           SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+          # Opcional: sem o secret, vale só a origem de produção do app.
+          APP_ORIGINS: ${{ secrets.APP_ORIGINS }}
         run: |
           php -r '
             $config = [
@@ -80,6 +82,7 @@ jobs:
                 "password" => getenv("DB_PASSWORD"),
               ],
               "allowed_origins" => array_values(array_filter(array_map("trim", explode(",", (string) getenv("ADMIN_ORIGINS"))))),
+              "app_origins" => array_values(array_filter(array_map("trim", explode(",", (string) (getenv("APP_ORIGINS") ?: "https://rppay.ronipaschoal.com.br"))))),
               "setup_token" => (string) getenv("SETUP_TOKEN"),
             ];
             file_put_contents("api/config.php", "<?php\n\nreturn " . var_export($config, true) . ";\n");
