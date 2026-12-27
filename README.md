@@ -10,16 +10,21 @@ Deployed at [`https://api.rppay.ronipaschoal.com.br`](https://api.rppay.ronipasc
 
 ## 📱 About the project
 
-The API has three kinds of routes:
+The API has four kinds of routes:
 
 * **Public** (read-only, read by the app): the active bottom bar menus and the active drawer items, in order.
 * **App accounts** (`/auth`, used by the app): registration, login, current user and logout of the app's end users. These accounts are completely separate from the admins.
+* **Account** (`/account` and `/pix`, used by the app with the app token): balance, statement, deposit and Pix payments of the logged-in user.
 * **Admin** (login required, used by the admin panel): create, edit, delete, activate/deactivate and reorder those items, as **drafts** that are published item by item.
 
 Currently, the project includes:
 
 * Public routes `GET /menus` and `GET /drawer-items`
 * App end-user registration and login with a token (valid for 30 days), separate from the admins
+* Real account balance per app user, stored in integer cents, with a statement (deposits and Pix sent)
+* Deposit by the user (for now it only adds the value to the account) and simulated Pix to any key (CPF, CNPJ, email, phone or random key), confirmed with the account password
+* Limits of R$ 10.000,00 per deposit and per Pix, and the balance never goes negative
+* Idempotent deposit and Pix (`Idempotency-Key` header): a retry returns the original result instead of applying twice
 * Admin login with a token (valid for 12 hours)
 * Login lockout after 5 wrong passwords in a row (for 15 minutes), for admins and app users
 * Per-IP limits: 10 failed logins per 15 minutes, and 10 registrations per hour
@@ -28,7 +33,7 @@ Currently, the project includes:
 * Drafts: admin changes only reach the app after each item is published (see [Drafts and publishing](#-drafts-and-publishing))
 * Read-only preview tokens (1 hour) so the admin simulator can show the draft version
 * Per-field validation, with all errors returned together
-* Open CORS on the public routes, restricted to the configured origins on the `/admin` and `/auth` routes
+* Open CORS on the public routes, restricted to the configured origins on the `/admin`, `/auth`, `/account` and `/pix` routes
 * Creation of the first admin through a setup route that can be turned off
 * Database migrations applied automatically on every deploy (`POST /admin/migrate`)
 * Integration tests against a test MySQL/MariaDB database
@@ -40,14 +45,14 @@ RP Pay is split into three repositories:
 
 | Project | What it does | Relation to this API |
 | ------- | ------------ | -------------------- |
-| [`rppay`](https://github.com/ronipaschoal/rppay) | Flutter app (the fictional bank) | Reads `GET /menus` and `GET /drawer-items` on startup; users sign up and log in through `/auth` |
+| [`rppay`](https://github.com/ronipaschoal/rppay) | Flutter app (the fictional bank) | Reads `GET /menus` and `GET /drawer-items` on startup; users sign up and log in through `/auth`, and see the balance, deposit and send Pix through `/account` and `/pix` |
 | [`rppay_api`](https://github.com/ronipaschoal/rppay_api) | This API (PHP + MySQL) | Stores the data |
 | [`rppay_admin`](https://github.com/ronipaschoal/rppay_admin) | Flutter web panel | Edits the data through the `/admin` routes |
 
 ```text
-rppay (app) ──/menus, /drawer-items, /auth/...──▶ rppay_api ◀──/admin/... (token)── rppay_admin (panel)
-                                              │
-                                            MySQL
+rppay (app) ──/menus, /drawer-items, /auth, /account, /pix──▶ rppay_api ◀──/admin/... (token)── rppay_admin (panel)
+                                                                  │
+                                                                MySQL
 ```
 
 ## 🏗️ Architecture
@@ -60,6 +65,7 @@ The API uses no framework and no external dependencies (no Composer). Every requ
 * **`Validator`** collects errors per field and throws a single 422 at the end.
 * **`Auth`** handles admin setup, login, logout and token verification.
 * **`AppAuth`** does the same for the app's end users: registration, login, current user and logout, with its own tables. An admin token is not accepted on `/auth` and an app token is not accepted on `/admin`.
+* **`Accounts`** handles the app user's account: balance, statement, deposit and Pix. Every balance change runs in one database transaction that locks the account row (`SELECT ... FOR UPDATE`) and inserts the statement row together. **`PixKeys`** validates and normalizes the Pix keys.
 * **`PreviewTokens`** creates and checks the simulator's preview tokens.
 * **`Migrator`** applies the pending files of `api/migrations/`, in order, and records them in `schema_migrations`. **`Migrations`** is the `POST /admin/migrate` route that the deploy calls.
 
@@ -98,6 +104,7 @@ rppay_api/
 │       ├── App.php               # Routes, CORS and error handling
 │       ├── Auth.php              # Admin setup, login, logout and token verification and per-IP limit
 │       ├── AppAuth.php           # App users: registration, login, current user and logout
+│       ├── Account.php           # Balance, statement, deposit and Pix (Accounts and PixKeys)
 │       ├── Migrator.php          # Migration runner and the /admin/migrate route
 │       ├── Http.php              # Request, Response, Router, HttpException and Database (PDO)
 │       ├── Preview.php           # Preview tokens of the admin simulator
@@ -125,6 +132,8 @@ rppay_api/
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
 | `app_users` | App end users (name, email in lowercase and unique, password hash, failed attempts, lockout) |
 | `app_user_tokens` | App login tokens (SHA-256 only), with expiry |
+| `accounts` | One row per app user: `balance_cents` (BIGINT, never negative), wrong Pix password counter and Pix lockout |
+| `account_transactions` | Statement: `type` (`deposit`/`pix_out`), `amount_cents`, `balance_after_cents`, `pix_key` and `pix_key_type` (Pix only), `description`, `idempotency_key` (unique per user) and the hash of the request, `created_at` |
 | `app_auth_attempts` | Per-IP counters for the `/auth` routes (`login` failures and `register` attempts), in fixed windows |
 | `login_attempts` | Failed admin logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
 | `schema_migrations` | Migrations already applied (`version` = file name, `applied_at`), created by the runner |
@@ -141,6 +150,11 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 | POST | `/auth/login` | – | `{email, password}` → `{token, expiresAt, user}` |
 | GET | `/auth/me` | app token | `{user}` of the token |
 | POST | `/auth/logout` | app token | Invalidates the token (204) |
+| GET | `/account` | app token | `{balanceCents}` of the user |
+| GET | `/account/transactions` | app token | Statement, newest first: `?limit=` (1–50, default 20) and `?before=<id>` → `{items, nextBefore}` |
+| GET | `/account/transactions/{id}` | app token | One transaction of the user (the receipt); someone else's gives 404 |
+| POST | `/account/deposits` | app token | `{amountCents}` + `Idempotency-Key` → 201 with the transaction |
+| POST | `/pix/payments` | app token | `{amountCents, key, keyType?, description?, password}` + `Idempotency-Key` → 201 with the transaction |
 | POST | `/admin/setup` | setup token | Creates the first admin |
 | POST | `/admin/login` | – | `{username, password}` → `{token, expiresAt}` |
 | POST | `/admin/logout` | token | Invalidates the token |
@@ -171,6 +185,33 @@ Registration and login return the same body. `expiresAt` is in UTC; the token is
 * **Limits**: 5 wrong passwords in a row lock the account for 15 minutes. Per IP, 10 failed logins in 15 minutes or 10 registrations in 1 hour give 429 until the window ends.
 * **Logout** always responds 204 and deletes the token sent, if any.
 * Missing, unknown, expired or revoked tokens give 401 on `/auth/me`.
+
+### Account, deposit and Pix (`/account`, `/pix`)
+
+Money is always an **integer number of cents** (`amountCents: 12345` is R$ 123,45); floats and strings are rejected. Every account starts at R$ 0,00 (accounts that existed before migration `0005` too). Transaction format (the body of `POST /account/deposits`, `POST /pix/payments` and `GET /account/transactions/{id}`, and each item of the statement):
+
+```json
+{"id": 42, "type": "pix_out", "amountCents": 12345, "balanceAfterCents": 987655, "pixKey": "52998224725", "pixKeyType": "cpf", "description": "Almoço", "createdAt": "2026-12-27T12:00:00Z"}
+```
+
+`amountCents` is always positive; `type` says whether it came in (`deposit`) or went out (`pix_out`). On deposits, `pixKey`, `pixKeyType` and `description` are `null`. The statement is `{"items": [...], "nextBefore": 41}`: pass `nextBefore` as `?before=` to get the next page; it is `null` on the last one.
+
+* **Limits**: the amount must be greater than zero and at most R$ 10.000,00 (`1000000`) per deposit and per Pix (422 with `fields.amountCents`). A Pix bigger than the balance gives 422 `{"error": "Saldo insuficiente"}`: the balance never goes negative (the table also has a `CHECK`).
+* **Concurrency**: the balance update and the statement insert run in one database transaction that locks the account row (`SELECT ... FOR UPDATE`), so two requests at the same time wait for each other and the second one sees the new balance.
+* **Idempotency**: `POST /account/deposits` and `POST /pix/payments` require the `Idempotency-Key` header (1 to 64 letters, numbers, `-` or `_`; the app sends a new UUID per attempt), otherwise 400. The key is stored with the transaction, unique per user. Repeating the request with the same key returns the original transaction (201, with `Idempotent-Replayed: true`) and doesn't apply it again; the same key with different data gives 422. Failed requests store nothing, so they can be retried with the same key.
+* **Pix (simulated)**: accepts any valid key and only debits the sender; nobody receives the money, not even when the key belongs to another user. `keyType` is optional (`cpf`, `cnpj`, `email`, `phone` or `random`); without it, the type is detected from the format. Keys are stored normalized:
+
+  | Type | Accepted | Stored as |
+  | --- | --- | --- |
+  | `cpf` | 11 digits, with or without `.` and `-`, valid check digits | `52998224725` |
+  | `cnpj` | 14 digits, with or without `.`, `/` and `-`, valid check digits | `11222333000181` |
+  | `email` | valid email up to 77 characters | lowercase |
+  | `phone` | Brazilian mobile: `+55`, area code and 9 digits starting with 9 (without `+55`, it is added when `keyType` is `phone`) | `+5511987654321` |
+  | `random` | UUID | lowercase |
+
+  `description` is optional, up to 140 characters.
+* **Password**: the Pix needs the account `password` (checked with `password_verify`). A wrong password gives **403** `{"error": "Senha incorreta"}` (not 401: the session is still valid). Five wrong passwords in a row block the user's Pix for 15 minutes (429), even with the right password; the login and the other users are not affected. The right password resets the counter.
+* Missing, unknown or expired tokens give 401; admin tokens are not accepted.
 
 ### Menu (`/menus`)
 
@@ -294,7 +335,7 @@ php -S 127.0.0.1:8000 -t api api/index.php
 | --- | -------- |
 | `db` | Database `host`, `port`, `name`, `user` and `password` |
 | `allowed_origins` | Origins allowed to call the `/admin` routes (the admin panel; in development, for example `http://localhost:8081`) |
-| `app_origins` | Origins allowed to call the `/auth` routes (the app on the web; in development, for example `http://localhost:8080`). The mobile app sends no `Origin` and doesn't need it. When the key is missing, only `https://rppay.ronipaschoal.com.br` is allowed |
+| `app_origins` | Origins allowed to call the `/auth`, `/account` and `/pix` routes (the app on the web; in development, for example `http://localhost:8080`). The mobile app sends no `Origin` and doesn't need it. When the key is missing, only `https://rppay.ronipaschoal.com.br` is allowed |
 | `setup_token` | Only needed to create the first admin. When empty, the `/admin/setup` route responds 404 |
 | `migration_token` | Token of `POST /admin/migrate`. When empty, the route responds 404 |
 | `environment` | `production` (default) or `development`; outside production every response has `X-Robots-Tag: noindex, nofollow` |
@@ -311,7 +352,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 204 checks (all passing in CI), in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), migrations (runner and `/admin/migrate` route), environments and logout.
+There are 296 checks (all passing in CI), in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), account and Pix (auth required, balance, deposit, limits, zero and negative amounts, idempotent retries, Pix keys, insufficient funds, wrong password and its lockout, statement pages, receipts, row locking, CORS), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
@@ -321,7 +362,7 @@ The folder is inside `api/` because only `api/` is deployed. It is never served:
 
 ### Adding a migration
 
-1. Create the next file, for example `api/migrations/0005_description.sql` (today the last one is `0004_drafts.sql`). One file can have several statements separated by `;`.
+1. Create the next file, for example `api/migrations/0006_description.sql` (today the last one is `0005_accounts.sql`). One file can have several statements separated by `;`.
 2. **Additive and idempotent only**: `CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS` (MariaDB), new tables and columns with defaults. Nothing that drops or renames what the deployed code still uses, and nothing that fails if it runs twice.
 3. **Never edit a migration that is already in `main` or `dev`**: it has already run there. Fix it with a new file.
 4. Run the tests (they build the test database from the migrations) and open the PR.
@@ -358,6 +399,8 @@ The empty JSON body is required: the hosting's ModSecurity rejects a `POST` with
 The first run in production only records `0001` and `0002` (their tables already exist there) and creates the app account tables of `0003`.
 
 `0004_drafts.sql` only creates the `item_drafts` and `preview_tokens` tables: the existing items stay published and the app sees no change.
+
+`0005_accounts.sql` creates the `accounts` and `account_transactions` tables and an account with R$ 0,00 for every app user that already exists (new users get theirs on the first `/account` or `/pix` call).
 
 ## 🔄 CI/CD
 

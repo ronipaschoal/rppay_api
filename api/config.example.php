@@ -14,7 +14,7 @@ return [
     'allowed_origins' => [
         'https://admin.rppay.ronipaschoal.com.br',
     ],
-    // Origens que podem chamar as rotas /auth (o app RP Pay na web). O app no
+    // Origens que podem chamar as rotas /auth, /account e /pix (o app RP Pay na web). O app no
     // celular não manda Origin. Em desenvolvimento, inclua a origem local do
     // flutter run (ex.: http://localhost:8080). Sem a chave, vale só a de produção.
     'app_origins' => [
