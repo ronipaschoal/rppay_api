@@ -20,6 +20,14 @@ final class App
      *   GET  /auth/me              {user} (token do app)
      *   POST /auth/logout
      *
+     * Conta do usuário do app (token do app; valores em centavos):
+     *   GET  /account                     {balanceCents}
+     *   GET  /account/transactions        ?limit=&before= -> {items, nextBefore}
+     *   GET  /account/transactions/{id}   uma transação do extrato
+     *   POST /account/deposits            {amountCents} (header Idempotency-Key)
+     *   POST /pix/payments                {amountCents, key, keyType?, description?,
+     *                                     password} (header Idempotency-Key)
+     *
      * Admin:
      *   POST /admin/setup           cria o primeiro admin (precisa do setup_token)
      *   POST /admin/migrate         aplica as migrações pendentes (precisa do
@@ -50,6 +58,13 @@ final class App
         $router->add('POST', '/auth/login', $appAuth->login(...));
         $router->add('GET', '/auth/me', $appAuth->me(...));
         $router->add('POST', '/auth/logout', $appAuth->logout(...));
+
+        $accounts = new Accounts($db, $appAuth);
+        $router->add('GET', '/account', $accounts->show(...));
+        $router->add('GET', '/account/transactions', $accounts->transactions(...));
+        $router->add('GET', '/account/transactions/{id}', $accounts->transaction(...));
+        $router->add('POST', '/account/deposits', $accounts->deposit(...));
+        $router->add('POST', '/pix/payments', $accounts->pix(...));
 
         $router->add('POST', '/admin/setup', $auth->setup(...));
         $router->add('POST', '/admin/login', $auth->login(...));
@@ -133,7 +148,7 @@ final class App
     /**
      * Rotas públicas aceitam qualquer origem (só leitura, dados públicos).
      * Rotas /admin só as origens de `allowed_origins` na configuração, e
-     * rotas /auth (contas do app) só as de `app_origins`. O app no celular
+     * rotas /auth, /account e /pix (contas do app) só as de `app_origins`. O app no celular
      * não manda Origin e não depende de CORS.
      * /admin/migrate é chamada só de servidor a servidor: nunca tem CORS.
      *
@@ -144,12 +159,15 @@ final class App
         $origin = $request->header('origin');
         $allowed = match (true) {
             str_starts_with($request->path, '/admin/') => $config['allowed_origins'] ?? [],
-            str_starts_with($request->path, '/auth/') => $config['app_origins'] ?? self::DEFAULT_APP_ORIGINS,
+            str_starts_with($request->path, '/auth/'),
+            $request->path === '/account',
+            str_starts_with($request->path, '/account/'),
+            str_starts_with($request->path, '/pix/') => $config['app_origins'] ?? self::DEFAULT_APP_ORIGINS,
             default => null,
         };
         $headers = [
             'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers' => 'Content-Type, Authorization',
+            'Access-Control-Allow-Headers' => 'Content-Type, Authorization, Idempotency-Key',
             'Access-Control-Max-Age' => '600',
             'Vary' => 'Origin',
         ];
