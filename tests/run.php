@@ -16,6 +16,7 @@ namespace RpPay;
 require __DIR__ . '/../api/src/Http.php';
 require __DIR__ . '/../api/src/Auth.php';
 require __DIR__ . '/../api/src/AppAuth.php';
+require __DIR__ . '/../api/src/Account.php';
 require __DIR__ . '/../api/src/Migrator.php';
 require __DIR__ . '/../api/src/Preview.php';
 require __DIR__ . '/../api/src/Resource.php';
@@ -53,10 +54,9 @@ $initialMigrations = (new Migrator($db, $migrationsDir))->migrate();
 $db->exec((string) file_get_contents(__DIR__ . '/../database/seed.sql'));
 
 /** @return array{int, mixed, array<string, string>} status, corpo, headers */
-function call(string $method, string $path, mixed $body = null, ?string $token = null, ?string $origin = null, string $ip = '192.0.2.1'): array
+function call(string $method, string $path, mixed $body = null, ?string $token = null, ?string $origin = null, string $ip = '192.0.2.1', array $headers = []): array
 {
     global $config, $db;
-    $headers = [];
     if ($token !== null) {
         $headers['authorization'] = "Bearer $token";
     }
@@ -580,6 +580,254 @@ check('e-mails repetidos também gastam o limite (409 vira 429)', $status === 42
 $db->exec("DELETE FROM app_users WHERE id = $appUserId");
 check('excluir a conta apaga os tokens dela',
     $db->query("SELECT COUNT(*) FROM app_user_tokens WHERE user_id = $appUserId")->fetchColumn() == 0);
+
+echo "Conta do app: saldo e depósito\n";
+[, $body] = call('POST', '/auth/register', ['name' => 'Ana Conta', 'email' => 'ana@example.com', 'password' => 'senha-da-ana-1'], ip: '203.0.113.80');
+$anaToken = $body['token'];
+$anaId = $body['user']['id'];
+[, $body] = call('POST', '/auth/register', ['name' => 'Beto Conta', 'email' => 'beto@example.com', 'password' => 'senha-do-beto-1'], ip: '203.0.113.81');
+$betoToken = $body['token'];
+$betoId = $body['user']['id'];
+$keyN = 0;
+/** Chama com o token e uma Idempotency-Key nova (ou a dada). */
+function money(string $method, string $path, string $token, mixed $body = null, ?string $key = null): array
+{
+    global $keyN;
+    $key ??= 'teste-' . (++$keyN);
+    return call($method, $path, $body, $token, headers: ['idempotency-key' => $key]);
+}
+
+foreach ([['GET', '/account'], ['GET', '/account/transactions'], ['GET', '/account/transactions/1'],
+    ['POST', '/account/deposits'], ['POST', '/pix/payments']] as [$method, $path]) {
+    [$status] = call($method, $path, ['amountCents' => 100], headers: ['idempotency-key' => 'x']);
+    check("$method $path sem token dá 401", $status === 401, $status);
+}
+[$status] = call('GET', '/account', token: $token);
+check('token de admin não vale em /account', $status === 401, $status);
+
+[$status, $body] = call('GET', '/account', token: $anaToken);
+check('conta nova começa com R$ 0,00', $status === 200 && $body === ['balanceCents' => 0], $body);
+// Contas criadas antes da 0005 não têm linha em accounts: a migração cria.
+$db->exec("INSERT INTO app_users (name, email, password_hash) VALUES ('Antiga', 'antiga@example.com', 'x')");
+$oldUserId = (int) $db->lastInsertId();
+$db->exec("DELETE FROM schema_migrations WHERE version = '0005_accounts.sql'");
+$applied = (new Migrator($db, $migrationsDir))->migrate();
+check('a 0005 roda de novo sem erro e cria a conta das contas que já existiam', $applied === ['0005_accounts.sql']
+    && $db->query("SELECT balance_cents FROM accounts WHERE user_id = $oldUserId")->fetchColumn() == 0
+    && $db->query("SELECT COUNT(*) FROM app_users u LEFT JOIN accounts a ON a.user_id = u.id WHERE a.user_id IS NULL")->fetchColumn() == 0, $applied);
+$db->exec("DELETE FROM app_users WHERE id = $oldUserId");
+[$status, $body] = call('GET', '/account/transactions', token: $anaToken);
+check('extrato vazio', $status === 200 && $body === ['items' => [], 'nextBefore' => null], $body);
+
+[$status, $body] = call('POST', '/account/deposits', ['amountCents' => 100], $anaToken);
+check('depósito sem Idempotency-Key dá 400', $status === 400 && str_contains($body['error'], 'Idempotency-Key'), $body);
+[$status] = call('POST', '/account/deposits', ['amountCents' => 100], $anaToken, headers: ['idempotency-key' => str_repeat('a', 65)]);
+check('Idempotency-Key longa demais dá 400', $status === 400, $status);
+foreach ([0, -100, 10.5, '100', null, 1_000_001] as $amount) {
+    [$status, $body] = money('POST', '/account/deposits', $anaToken, ['amountCents' => $amount]);
+    check('depósito de ' . json_encode($amount) . ' dá 422', $status === 422 && isset($body['fields']['amountCents']), $body);
+}
+check('limite do depósito em português', $body['fields']['amountCents'] === 'O valor máximo por operação é R$ 10.000,00', $body);
+check('depósitos inválidos não mexem no saldo',
+    call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 0]);
+
+[$status, $deposit] = money('POST', '/account/deposits', $anaToken, ['amountCents' => 1_000_000], 'dep-1');
+check('depósito de R$ 10.000,00 (o limite) dá 201', $status === 201 && $deposit['type'] === 'deposit'
+    && $deposit['amountCents'] === 1_000_000 && $deposit['balanceAfterCents'] === 1_000_000
+    && $deposit['pixKey'] === null && is_int($deposit['id'])
+    && abs(strtotime($deposit['createdAt']) - time()) < 60 && str_ends_with($deposit['createdAt'], 'Z'), $deposit);
+check('o saldo aumenta na hora', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 1_000_000]);
+
+[$status, $body, $headers] = money('POST', '/account/deposits', $anaToken, ['amountCents' => 1_000_000], 'dep-1');
+check('repetir com a mesma Idempotency-Key devolve a transação original', $status === 201 && $body === $deposit
+    && ($headers['Idempotent-Replayed'] ?? null) === 'true', $body);
+check('e não deposita de novo', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 1_000_000]
+    && $db->query("SELECT COUNT(*) FROM account_transactions WHERE user_id = $anaId")->fetchColumn() == 1);
+[$status, $body] = money('POST', '/account/deposits', $anaToken, ['amountCents' => 500], 'dep-1');
+check('mesma chave com outro valor dá 422', $status === 422
+    && $body['error'] === 'Idempotency-Key já usada em outra operação', $body);
+[$status, $body] = money('POST', '/account/deposits', $betoToken, ['amountCents' => 2_500], 'dep-1');
+check('a mesma chave vale à parte para cada usuário', $status === 201 && $body['balanceAfterCents'] === 2_500, $body);
+check('o saldo é de cada usuário', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 1_000_000]
+    && call('GET', '/account', token: $betoToken)[1] === ['balanceCents' => 2_500]);
+
+echo "Conta do app: Pix\n";
+$pix = fn (array $data, ?string $key = null, ?string $tok = null) => money('POST', '/pix/payments', $tok ?? $anaToken,
+    $data + ['amountCents' => 1_000, 'key' => 'maria@example.com', 'password' => 'senha-da-ana-1'], $key);
+
+[$status, $body] = $pix(['key' => '529.982.247-25', 'keyType' => 'cpf', 'description' => '  Almoço  de   sexta ', 'amountCents' => 12_345], 'pix-1');
+check('Pix com CPF dá 201 e debita', $status === 201 && $body['type'] === 'pix_out'
+    && $body['amountCents'] === 12_345 && $body['balanceAfterCents'] === 1_000_000 - 12_345
+    && $body['pixKey'] === '52998224725' && $body['pixKeyType'] === 'cpf'
+    && $body['description'] === 'Almoço de sexta', $body);
+$pix1 = $body;
+check('saldo depois do Pix', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 987_655]);
+[$status, $body] = $pix(['key' => '529.982.247-25', 'keyType' => 'cpf', 'description' => '  Almoço  de   sexta ', 'amountCents' => 12_345], 'pix-1');
+check('Pix repetido com a mesma chave não debita de novo', $status === 201 && $body === $pix1
+    && call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 987_655], $body);
+
+$validKeys = [
+    [['key' => '11.222.333/0001-81', 'keyType' => 'cnpj'], '11222333000181', 'cnpj'],
+    [['key' => ' Fulano@Example.COM ', 'keyType' => 'email'], 'fulano@example.com', 'email'],
+    [['key' => '+55 (11) 98765-4321', 'keyType' => 'phone'], '+5511987654321', 'phone'],
+    [['key' => '21987654321', 'keyType' => 'phone'], '+5521987654321', 'phone'],
+    [['key' => '123E4567-E89B-12D3-A456-426614174000', 'keyType' => 'random'], '123e4567-e89b-12d3-a456-426614174000', 'random'],
+    [['key' => '529.982.247-25'], '52998224725', 'cpf'],
+    [['key' => 'ana.paula@example.com'], 'ana.paula@example.com', 'email'],
+    [['key' => '+5511987654321'], '+5511987654321', 'phone'],
+    [['key' => '11222333000181'], '11222333000181', 'cnpj'],
+];
+foreach ($validKeys as [$data, $normalized, $type]) {
+    [$status, $body] = $pix($data + ['amountCents' => 1]);
+    check('chave ' . $data['key'] . ' (' . ($data['keyType'] ?? 'sem tipo') . ") vale como $type",
+        $status === 201 && $body['pixKey'] === $normalized && $body['pixKeyType'] === $type, $body);
+}
+$invalidKeys = [
+    [['key' => '529.982.247-24', 'keyType' => 'cpf'], 'CPF inválido'],
+    [['key' => '111.111.111-11', 'keyType' => 'cpf'], 'CPF inválido'],
+    [['key' => '5299822472', 'keyType' => 'cpf'], 'CPF inválido'],
+    [['key' => '11.222.333/0001-80', 'keyType' => 'cnpj'], 'CNPJ inválido'],
+    [['key' => 'nao-e-email', 'keyType' => 'email'], 'E-mail inválido'],
+    [['key' => str_repeat('a', 70) . '@example.com', 'keyType' => 'email'], 'E-mail inválido'],
+    [['key' => '+1 555 123 4567', 'keyType' => 'phone'], 'Celular inválido (use +55, DDD e o número)'],
+    [['key' => '+55 11 3456-7890', 'keyType' => 'phone'], 'Celular inválido (use +55, DDD e o número)'],
+    [['key' => '123e4567-e89b-12d3-a456', 'keyType' => 'random'], 'Chave aleatória inválida'],
+    [['key' => '529.982.247-24'], 'CPF inválido'],
+    [['key' => 'qualquer coisa'], 'Chave Pix inválida'],
+    [['key' => '  '], 'Informe a chave Pix'],
+];
+foreach ($invalidKeys as [$data, $message]) {
+    [$status, $body] = $pix($data);
+    check('chave ' . json_encode($data['key']) . " dá 422: $message", $status === 422
+        && ($body['fields']['key'] ?? null) === $message, $body);
+}
+[$status, $body] = $pix(['keyType' => 'banco']);
+check('tipo de chave desconhecido dá 422', $status === 422 && isset($body['fields']['keyType']), $body);
+[$status, $body] = $pix(['description' => str_repeat('x', 141)]);
+check('descrição com mais de 140 caracteres dá 422', $status === 422 && isset($body['fields']['description']), $body);
+foreach ([0, -1, 1_000_001, 99.9] as $amount) {
+    [$status, $body] = $pix(['amountCents' => $amount]);
+    check('Pix de ' . json_encode($amount) . ' dá 422', $status === 422 && isset($body['fields']['amountCents']), $body);
+}
+[$status, $body] = money('POST', '/pix/payments', $anaToken, ['amountCents' => 100, 'key' => 'maria@example.com']);
+check('Pix sem senha dá 422', $status === 422 && ($body['fields']['password'] ?? null) === 'Informe a senha', $body);
+$balance = call('GET', '/account', token: $anaToken)[1]['balanceCents'];
+check('Pix recusados não mexem no saldo', $balance === 987_655 - 9, $balance);
+
+[$status, $body] = $pix(['amountCents' => 1_000_000]);
+check('Pix de R$ 10.000,00 com saldo menor dá 422 Saldo insuficiente', $status === 422
+    && $body['error'] === 'Saldo insuficiente', $body);
+[$status, $body] = $pix(['amountCents' => $balance]);
+check('Pix de todo o saldo deixa R$ 0,00', $status === 201 && $body['balanceAfterCents'] === 0, $body);
+[$status, $body] = $pix(['amountCents' => 1]);
+check('com saldo zero, até R$ 0,01 dá Saldo insuficiente', $status === 422 && $body['error'] === 'Saldo insuficiente', $body);
+check('o saldo nunca fica negativo', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 0]);
+[$status] = $pix(['amountCents' => 2_500, 'password' => 'senha-do-beto-1'], tok: $betoToken);
+check('Pix para a chave de outro usuário só debita quem envia', $status === 201
+    && call('GET', '/account', token: $betoToken)[1] === ['balanceCents' => 0]
+    && call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 0]);
+
+echo "Conta do app: senha do Pix\n";
+money('POST', '/account/deposits', $anaToken, ['amountCents' => 50_000]);
+[$status, $body] = $pix(['password' => 'senha-errada']);
+check('senha errada dá 403 Senha incorreta (não 401: a sessão continua)', $status === 403
+    && $body['error'] === 'Senha incorreta', $body);
+check('e não debita', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 50_000]);
+[$status] = $pix([]);
+check('senha certa depois de uma errada funciona e zera o contador', $status === 201
+    && (int) $db->query("SELECT pix_failed_attempts FROM accounts WHERE user_id = $anaId")->fetchColumn() === 0, $status);
+for ($i = 1; $i <= 5; $i++) {
+    [$status] = $pix(['password' => "errada-$i"]);
+}
+check('a 5ª senha errada seguida ainda dá 403', $status === 403, $status);
+[$status, $body] = $pix([]);
+check('depois disso o Pix fica bloqueado (429), mesmo com a senha certa', $status === 429
+    && str_contains($body['error'], 'Muitas tentativas'), $body);
+check('o bloqueio do Pix não bloqueia o login',
+    call('POST', '/auth/login', ['email' => 'ana@example.com', 'password' => 'senha-da-ana-1'], ip: '203.0.113.82')[0] === 200);
+check('nem o Pix dos outros usuários', $pix(['amountCents' => 1, 'password' => 'senha-do-beto-1'], tok: $betoToken)[1]['error'] === 'Saldo insuficiente');
+$db->exec("UPDATE accounts SET pix_locked_until = UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE user_id = $anaId");
+[$status] = $pix([]);
+check('vencidos os 15 minutos, o Pix volta a funcionar', $status === 201, $status);
+check('saldo final da Ana', call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 48_000]);
+
+echo "Conta do app: extrato\n";
+[$status, $page] = call('GET', '/account/transactions?limit=3', token: $anaToken);
+$total = (int) $db->query("SELECT COUNT(*) FROM account_transactions WHERE user_id = $anaId")->fetchColumn();
+check('extrato com as mais novas primeiro', $status === 200 && count($page['items']) === 3
+    && $page['items'][0]['id'] > $page['items'][1]['id'] && $page['items'][0]['balanceAfterCents'] === 48_000
+    && $page['nextBefore'] === $page['items'][2]['id'], $page);
+$seen = array_column($page['items'], 'id');
+while ($page['nextBefore'] !== null) {
+    [, $page] = call('GET', '/account/transactions?limit=3&before=' . $page['nextBefore'], token: $anaToken);
+    $seen = array_merge($seen, array_column($page['items'], 'id'));
+}
+$sorted = $seen;
+rsort($sorted);
+check('páginas com before cobrem todo o extrato, em ordem e sem repetir', count($seen) === $total
+    && count(array_unique($seen)) === $total && $seen === $sorted, $seen);
+[, $page] = call('GET', '/account/transactions', token: $anaToken);
+check('sem limit, até 20 itens', count($page['items']) === min(20, $total), count($page['items']));
+foreach (['limit=0', 'limit=51', 'limit=abc', 'before=-1', 'before=0'] as $query) {
+    [$status] = call('GET', "/account/transactions?$query", token: $anaToken);
+    check("?$query dá 422", $status === 422, $status);
+}
+[, $page] = call('GET', '/account/transactions', token: $betoToken);
+check('o extrato só tem as transações do usuário', count($page['items']) === 2
+    && array_column($page['items'], 'type') === ['pix_out', 'deposit'], $page);
+
+[$status, $body] = call('GET', "/account/transactions/{$pix1['id']}", token: $anaToken);
+check('GET /account/transactions/{id} devolve o comprovante', $status === 200 && $body === $pix1, $body);
+[$status, $body] = call('GET', "/account/transactions/{$pix1['id']}", token: $betoToken);
+check('transação de outro usuário dá 404', $status === 404 && $body['error'] === 'Transação não encontrada', $body);
+[$status] = call('GET', '/account/transactions/999999', token: $anaToken);
+check('transação inexistente dá 404', $status === 404, $status);
+
+echo "Conta do app: concorrência\n";
+// Outra conexão segura a linha da conta (como uma requisição no meio do
+// débito): a requisição espera a trava, e aqui a espera é de 1 segundo.
+$other = Database::connect($dbConfig);
+$other->beginTransaction();
+$other->query("SELECT balance_cents FROM accounts WHERE user_id = $anaId FOR UPDATE");
+$db->exec('SET SESSION innodb_lock_wait_timeout = 1');
+$logFile = sys_get_temp_dir() . '/rppay_lock_' . bin2hex(random_bytes(4)) . '.log';
+$previousLog = ini_set('error_log', $logFile);
+[$status] = $pix(['amountCents' => 48_000], 'lock-1');
+ini_set('error_log', (string) $previousLog);
+@unlink($logFile);
+check('com a conta travada por outra transação, o Pix espera (e aqui desiste)', $status === 500, $status);
+$other->rollBack();
+$db->exec('SET SESSION innodb_lock_wait_timeout = 50');
+check('nada foi gravado na tentativa que esperou',
+    call('GET', '/account', token: $anaToken)[1] === ['balanceCents' => 48_000]
+    && $db->query("SELECT COUNT(*) FROM account_transactions WHERE idempotency_key = 'lock-1'")->fetchColumn() == 0);
+[$status] = $pix(['amountCents' => 48_000], 'lock-1');
+[$status2, $body] = $pix(['amountCents' => 48_000], 'lock-2');
+check('solta a trava, o primeiro débito passa e o segundo vê o saldo novo', $status === 201
+    && $status2 === 422 && $body['error'] === 'Saldo insuficiente', [$status, $body]);
+$db->beginTransaction();
+$error = null;
+try {
+    $db->exec("UPDATE accounts SET balance_cents = -1 WHERE user_id = $anaId");
+} catch (\PDOException $e) {
+    $error = $e->getCode();
+}
+$db->rollBack();
+check('o banco também recusa saldo negativo (CHECK)', $error !== null, $error);
+
+echo "Conta do app: CORS\n";
+[, , $headers] = call('GET', '/account', token: $anaToken, origin: 'https://app.example.com');
+check('origem do app recebe CORS em /account', ($headers['Access-Control-Allow-Origin'] ?? null) === 'https://app.example.com'
+    && str_contains($headers['Access-Control-Allow-Headers'] ?? '', 'Idempotency-Key'), $headers);
+[$status, , $headers] = call('OPTIONS', '/pix/payments', origin: 'https://app.example.com');
+check('preflight de /pix/payments dá 204 com CORS', $status === 204 && isset($headers['Access-Control-Allow-Origin']));
+[, , $headers] = call('GET', '/account/transactions', token: $anaToken, origin: 'https://evil.example.com');
+check('origem desconhecida não recebe CORS em /account', !isset($headers['Access-Control-Allow-Origin']), $headers);
+
+$db->exec("DELETE FROM app_users WHERE id = $betoId");
+check('excluir o usuário apaga a conta e o extrato dele',
+    $db->query("SELECT COUNT(*) FROM accounts WHERE user_id = $betoId")->fetchColumn() == 0
+    && $db->query("SELECT COUNT(*) FROM account_transactions WHERE user_id = $betoId")->fetchColumn() == 0);
 
 echo "Migrações\n";
 $realFiles = array_map('basename', glob("$migrationsDir/*.sql"));
