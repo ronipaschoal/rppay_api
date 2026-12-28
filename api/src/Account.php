@@ -202,6 +202,44 @@ final class Accounts
         return Response::json($this->toJson($this->findTransaction($userId, 'id = ?', $id)), 201);
     }
 
+    /**
+     * DELETE /auth/me {password}: exclui a conta do usuário do app e todos
+     * os dados dele (saldo, extrato com as chaves de idempotência, bloqueios
+     * do Pix e sessões) numa transação só; 204.
+     *
+     * A senha é conferida como no Pix e divide o mesmo contador: errar dá
+     * 403 e a 5ª errada seguida bloqueia Pix e exclusão por 15 minutos (429),
+     * então um token roubado não ganha tentativas extras.
+     */
+    public function deleteUser(Request $request): Response
+    {
+        $user = $this->auth->requireUser($request);
+        $password = $request->json()['password'] ?? null;
+        if (!is_string($password) || $password === '') {
+            throw new HttpException(422, 'Dados inválidos', ['password' => 'Informe a senha']);
+        }
+        $this->ensureAccount($user['id']);
+        $this->verifyPassword($user['id'], $password);
+
+        $this->db->beginTransaction();
+        try {
+            // Trava a conta: um Pix ou depósito em andamento termina antes.
+            $this->db->prepare('SELECT user_id FROM accounts WHERE user_id = ? FOR UPDATE')
+                ->execute([$user['id']]);
+            // As chaves estrangeiras já apagam em cascata; aqui fica explícito.
+            foreach (['account_transactions', 'accounts', 'app_user_tokens'] as $table) {
+                $this->db->prepare("DELETE FROM $table WHERE user_id = ?")->execute([$user['id']]);
+            }
+            $this->db->prepare('DELETE FROM app_users WHERE id = ?')->execute([$user['id']]);
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
+
+        return Response::noContent();
+    }
+
     /** Cria a conta (saldo zero) se o usuário ainda não tem. */
     private function ensureAccount(int $userId): void
     {
@@ -209,8 +247,9 @@ final class Accounts
     }
 
     /**
-     * Confere a senha da conta para confirmar o Pix. Errar conta por usuário;
-     * a 5ª seguida bloqueia o Pix por 15 minutos. Acertar zera o contador.
+     * Confere a senha da conta para confirmar o Pix (ou a exclusão da conta).
+     * Errar conta por usuário; a 5ª seguida bloqueia o Pix e a exclusão por
+     * 15 minutos. Acertar zera o contador.
      */
     private function verifyPassword(int $userId, string $password): void
     {
