@@ -829,6 +829,59 @@ check('excluir o usuário apaga a conta e o extrato dele',
     $db->query("SELECT COUNT(*) FROM accounts WHERE user_id = $betoId")->fetchColumn() == 0
     && $db->query("SELECT COUNT(*) FROM account_transactions WHERE user_id = $betoId")->fetchColumn() == 0);
 
+echo "Conta do app: exclusão\n";
+[, $body] = call('POST', '/auth/register', ['name' => 'Caio Exclui', 'email' => 'caio@example.com', 'password' => 'senha-do-caio-1'], ip: '203.0.113.90');
+$caioToken = $body['token'];
+$caioId = $body['user']['id'];
+$caioToken2 = call('POST', '/auth/login', ['email' => 'caio@example.com', 'password' => 'senha-do-caio-1'], ip: '203.0.113.90')[1]['token'];
+money('POST', '/account/deposits', $caioToken, ['amountCents' => 10_000], 'caio-dep-1');
+money('POST', '/pix/payments', $caioToken, ['amountCents' => 1_000, 'key' => 'ana@example.com', 'password' => 'senha-do-caio-1'], 'caio-pix-1');
+check('o usuário a excluir tem saldo e extrato', call('GET', '/account', token: $caioToken)[1] === ['balanceCents' => 9_000]
+    && $db->query("SELECT COUNT(*) FROM account_transactions WHERE user_id = $caioId")->fetchColumn() == 2);
+[$status] = call('DELETE', '/auth/me', ['password' => 'senha-do-caio-1']);
+check('DELETE /auth/me sem token dá 401', $status === 401, $status);
+[$status] = call('DELETE', '/auth/me', ['password' => 'senha-bem-longa'], token: $token);
+check('token de admin não exclui conta do app', $status === 401, $status);
+[$status, $body] = call('DELETE', '/auth/me', [], token: $caioToken);
+check('sem senha dá 422 no campo password', $status === 422 && isset($body['fields']['password']), $body);
+[$status] = call('DELETE', '/auth/me', '[1]', token: $caioToken);
+check('corpo que não é objeto dá 400', $status === 400, $status);
+[$status, $body] = call('DELETE', '/auth/me', ['password' => 'errada'], token: $caioToken);
+check('senha errada dá 403 Senha incorreta', $status === 403 && $body['error'] === 'Senha incorreta', $body);
+check('e não apaga nada', $db->query("SELECT COUNT(*) FROM app_users WHERE id = $caioId")->fetchColumn() == 1
+    && call('GET', '/auth/me', token: $caioToken)[0] === 200);
+for ($i = 2; $i <= 5; $i++) {
+    [$status] = call('DELETE', '/auth/me', ['password' => "errada-$i"], token: $caioToken);
+}
+check('a 5ª senha errada seguida ainda dá 403', $status === 403, $status);
+[$status, $body] = call('DELETE', '/auth/me', ['password' => 'senha-do-caio-1'], token: $caioToken);
+check('depois disso a exclusão fica bloqueada (429), mesmo com a senha certa', $status === 429
+    && str_contains($body['error'], 'Muitas tentativas'), $body);
+[$status] = money('POST', '/pix/payments', $caioToken, ['amountCents' => 1, 'key' => 'ana@example.com', 'password' => 'senha-do-caio-1']);
+check('o bloqueio vale também para o Pix (mesmo contador)', $status === 429, $status);
+$db->exec("UPDATE accounts SET pix_locked_until = UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE user_id = $caioId");
+[, , $headers] = call('OPTIONS', '/auth/me', origin: 'https://app.example.com');
+check('preflight libera DELETE para a origem do app', str_contains($headers['Access-Control-Allow-Methods'] ?? '', 'DELETE')
+    && ($headers['Access-Control-Allow-Origin'] ?? null) === 'https://app.example.com', $headers);
+$anaBefore = call('GET', '/account', token: $anaToken)[1];
+[$status, $body, $headers] = call('DELETE', '/auth/me', ['password' => 'senha-do-caio-1'], token: $caioToken, origin: 'https://app.example.com');
+check('senha certa exclui a conta: 204 sem corpo, com CORS', $status === 204 && $body === null
+    && ($headers['Access-Control-Allow-Origin'] ?? null) === 'https://app.example.com', [$status, $body, $headers]);
+$left = [];
+foreach (['app_users' => 'id', 'app_user_tokens' => 'user_id', 'accounts' => 'user_id', 'account_transactions' => 'user_id'] as $table => $column) {
+    $left[$table] = (int) $db->query("SELECT COUNT(*) FROM $table WHERE $column = $caioId")->fetchColumn();
+}
+check('usuário, sessões, conta e extrato (com as chaves de idempotência) foram apagados',
+    $left === ['app_users' => 0, 'app_user_tokens' => 0, 'accounts' => 0, 'account_transactions' => 0], $left);
+check('nenhuma sessão do usuário vale mais', call('GET', '/auth/me', token: $caioToken)[0] === 401
+    && call('GET', '/account', token: $caioToken2)[0] === 401);
+check('o login com a conta excluída falha',
+    call('POST', '/auth/login', ['email' => 'caio@example.com', 'password' => 'senha-do-caio-1'], ip: '203.0.113.91')[0] === 401);
+check('os outros usuários não mudam', call('GET', '/account', token: $anaToken)[1] === $anaBefore
+    && call('GET', '/auth/me', token: $anaToken)[0] === 200);
+[$status] = call('POST', '/auth/register', ['name' => 'Caio de Novo', 'email' => 'caio@example.com', 'password' => 'senha-do-caio-2'], ip: '203.0.113.91');
+check('o e-mail fica livre para um novo cadastro', $status === 201, $status);
+
 echo "Migrações\n";
 $realFiles = array_map('basename', glob("$migrationsDir/*.sql"));
 sort($realFiles);
