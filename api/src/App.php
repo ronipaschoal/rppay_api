@@ -19,6 +19,8 @@ final class App
      *   POST /auth/login           {email, password} -> {token, expiresAt, user}
      *   GET  /auth/me              {user} (token do app)
      *   POST /auth/logout
+     *   DELETE /auth/me             {password} exclui a conta e todos os dados
+     *                               dela (204; senha errada 403, bloqueio 429)
      *
      * Conta do usuário do app (token do app; valores em centavos):
      *   GET  /account                     {balanceCents}
@@ -65,6 +67,7 @@ final class App
         $router->add('GET', '/account/transactions/{id}', $accounts->transaction(...));
         $router->add('POST', '/account/deposits', $accounts->deposit(...));
         $router->add('POST', '/pix/payments', $accounts->pix(...));
+        $router->add('DELETE', '/auth/me', $accounts->deleteUser(...));
 
         $router->add('POST', '/admin/setup', $auth->setup(...));
         $router->add('POST', '/admin/login', $auth->login(...));

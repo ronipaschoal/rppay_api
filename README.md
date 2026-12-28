@@ -132,7 +132,7 @@ rppay_api/
 | `admin_tokens` | Login tokens (SHA-256 only), with expiry |
 | `app_users` | App end users (name, email in lowercase and unique, password hash, failed attempts, lockout) |
 | `app_user_tokens` | App login tokens (SHA-256 only), with expiry |
-| `accounts` | One row per app user: `balance_cents` (BIGINT, never negative), wrong Pix password counter and Pix lockout |
+| `accounts` | One row per app user: `balance_cents` (BIGINT, never negative), wrong password counter and lockout for Pix and account deletion |
 | `account_transactions` | Statement: `type` (`deposit`/`pix_out`), `amount_cents`, `balance_after_cents`, `pix_key` and `pix_key_type` (Pix only), `description`, `idempotency_key` (unique per user) and the hash of the request, `created_at` |
 | `app_auth_attempts` | Per-IP counters for the `/auth` routes (`login` failures and `register` attempts), in fixed windows |
 | `login_attempts` | Failed admin logins per IP (`ip`, `failed_attempts`, `window_started_at`), for the per-IP limit (also wrong migration tokens) |
@@ -150,6 +150,7 @@ The tables are created by the files in `api/migrations/` (see [Migrations](#-mig
 | POST | `/auth/login` | – | `{email, password}` → `{token, expiresAt, user}` |
 | GET | `/auth/me` | app token | `{user}` of the token |
 | POST | `/auth/logout` | app token | Invalidates the token (204) |
+| DELETE | `/auth/me` | app token + password | `{password}` → 204: deletes the account and all its data (see [Account deletion](#account-deletion)) |
 | GET | `/account` | app token | `{balanceCents}` of the user |
 | GET | `/account/transactions` | app token | Statement, newest first: `?limit=` (1–50, default 20) and `?before=<id>` → `{items, nextBefore}` |
 | GET | `/account/transactions/{id}` | app token | One transaction of the user (the receipt); someone else's gives 404 |
@@ -185,6 +186,14 @@ Registration and login return the same body. `expiresAt` is in UTC; the token is
 * **Limits**: 5 wrong passwords in a row lock the account for 15 minutes. Per IP, 10 failed logins in 15 minutes or 10 registrations in 1 hour give 429 until the window ends.
 * **Logout** always responds 204 and deletes the token sent, if any.
 * Missing, unknown, expired or revoked tokens give 401 on `/auth/me`.
+
+#### Account deletion
+
+`DELETE /auth/me` with the app token and `{"password": "..."}` deletes the user and everything tied to them (the `app_users` row, every session in `app_user_tokens`, the `accounts` row with its Pix lockout and the whole statement in `account_transactions`, including the idempotency keys) in one database transaction that first locks the account row, and responds 204 with no body. It's what the app's "Excluir conta" calls (Google Play requires in-app account deletion). Afterwards every token of the user gives 401 and the email can be registered again. The per-IP counters in `app_auth_attempts` are not tied to the user and expire with their window.
+
+* Missing password → 422 (`fields.password`); a body that isn't a JSON object → 400; no/invalid token → 401.
+* **Wrong password → 403** `Senha incorreta` (the session is still valid). It shares the Pix password counter: 5 wrong passwords in a row (Pix or deletion) block **both** for 15 minutes (429), so a stolen token gets no extra guesses. Login is not affected.
+* CORS as the other `/auth` routes (`DELETE` is in `Access-Control-Allow-Methods`).
 
 ### Account, deposit and Pix (`/account`, `/pix`)
 
@@ -352,7 +361,7 @@ TEST_DB_PASSWORD=<password> php tests/run.php
 
 Available variables (with their defaults): `TEST_DB_HOST` (`127.0.0.1`), `TEST_DB_PORT` (`3306`), `TEST_DB_NAME` (`rppay_test`), `TEST_DB_USER` (`rppay`) and `TEST_DB_PASSWORD` (empty).
 
-There are 296 checks (all passing in CI), in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), account and Pix (auth required, balance, deposit, limits, zero and negative amounts, idempotent retries, Pix keys, insufficient funds, wrong password and its lockout, statement pages, receipts, row locking, CORS), migrations (runner and `/admin/migrate` route), environments and logout.
+There are 313 checks (all passing in CI), in groups: public routes, authentication (setup, login, lockout, CORS), per-IP login limit, menus CRUD (including the webview allowlist), drawer CRUD, drafts (migration on a database with existing items, editing, creating and deleting, preview tokens, publish and discard, order), app accounts (registration, login, session, CORS, lockout and limits), account and Pix (auth required, balance, deposit, limits, zero and negative amounts, idempotent retries, Pix keys, insufficient funds, wrong password and its lockout, statement pages, receipts, row locking, CORS), account deletion (auth, password and shared lockout, everything deleted, other users untouched, CORS), migrations (runner and `/admin/migrate` route), environments and logout.
 
 ## 🗃️ Migrations
 
